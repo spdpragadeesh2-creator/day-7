@@ -19,16 +19,22 @@ import json
 import os
 import re
 import socket
+import threading
+import time
 import xml.etree.ElementTree as ET
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
-from urllib.parse import urljoin, urlparse
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from urllib.parse import parse_qs, urljoin, urlparse
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import requests
 import streamlit as st
+import urllib3.util.connection as _u3_conn
 from bs4 import BeautifulSoup
 from groq import Groq
 from PIL import Image, ImageOps
@@ -691,8 +697,11 @@ def extract_urls(text: str) -> list[str]:
     return urls
 
 
+_NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
+
+
 def is_safe_public_url(url: str) -> bool:
-    """Block non-HTTP(S) schemes and private/loopback/link-local hosts (SSRF guard)."""
+    """Block non-HTTP(S) schemes and private/loopback/link-local hosts (SSRF guard, NAT64-aware)."""
     try:
         parsed = urlparse(url)
     except Exception:
@@ -712,8 +721,11 @@ def is_safe_public_url(url: str) -> bool:
             ip = ipaddress.ip_address(addr)
         except ValueError:
             return False
+        if isinstance(ip, ipaddress.IPv6Address) and ip in _NAT64_NET:
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
         if (
-            ip.is_private
+            not ip.is_global
+            or ip.is_private
             or ip.is_loopback
             or ip.is_link_local
             or ip.is_multicast
@@ -727,25 +739,80 @@ def is_safe_public_url(url: str) -> bool:
 def _headers_for(url: str) -> dict[str, str]:
     host = (urlparse(url).hostname or "").lower()
     if host.endswith(("wikipedia.org", "wikimedia.org", "openverse.org")):
-        return {"User-Agent": "AtlasRAGBot/1.0 (https://github.com/spdpragadeesh2-creator/day-5)", "Accept-Language": "en-US,en;q=0.9"}
+        return {"User-Agent": "AtlasRAGBot/1.0 (https://github.com/spdpragadeesh2-creator/day-7)", "Accept-Language": "en-US,en;q=0.9"}
     return {"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
 
 
-def safe_get(url: str, timeout: int = 10, max_bytes: int = 4_000_000, params: dict | None = None):
-    """Fetch a public URL while validating every redirect target."""
+_GAI_TLS = threading.local()
+if not getattr(_u3_conn.allowed_gai_family, "_is_atlas_tls_gai", False):
+    _ORIG_GAI_FAMILY = _u3_conn.allowed_gai_family
+
+    def _tls_gai_family():
+        return getattr(_GAI_TLS, "family", None) or _ORIG_GAI_FAMILY()
+
+    _tls_gai_family._is_atlas_tls_gai = True
+    _u3_conn.allowed_gai_family = _tls_gai_family
+
+
+@contextmanager
+def _prefer_ipv4():
+    prev = getattr(_GAI_TLS, "family", None)
+    _GAI_TLS.family = socket.AF_INET
+    try:
+        yield
+    finally:
+        _GAI_TLS.family = prev
+
+
+def safe_get(
+    url: str,
+    timeout=10,
+    max_bytes: int = 4_000_000,
+    params: dict | None = None,
+    prefer_ipv4: bool = False,
+    retry_v4: bool = True,
+):
+    """Fetch a public URL while validating every redirect target (with optional IPv4 fallback)."""
     current = url
-    for _ in range(5):
+    for _ in range(4):
         if not is_safe_public_url(current):
             raise ValueError(f"Blocked unsafe URL: {current}")
-        resp = requests.get(
-            current,
-            params=params,
-            headers=_headers_for(current),
-            timeout=timeout,
-            allow_redirects=False,
-            stream=True,
-        )
+        req_params = params
         params = None
+        last_exc = None
+        resp = None
+        if prefer_ipv4:
+            families = (True,)
+        elif retry_v4:
+            families = (False, True)
+        else:
+            families = (False,)
+        for force_v4 in families:
+            try:
+                if force_v4:
+                    with _prefer_ipv4():
+                        resp = requests.get(
+                            current,
+                            params=req_params,
+                            headers=_headers_for(current),
+                            timeout=timeout,
+                            allow_redirects=False,
+                            stream=True,
+                        )
+                else:
+                    resp = requests.get(
+                        current,
+                        params=req_params,
+                        headers=_headers_for(current),
+                        timeout=timeout,
+                        allow_redirects=False,
+                        stream=True,
+                    )
+                break
+            except requests.exceptions.RequestException as exc:
+                last_exc = exc
+        if resp is None:
+            raise last_exc
         if resp.status_code in (301, 302, 303, 307, 308):
             loc = resp.headers.get("Location")
             resp.close()
@@ -821,10 +888,10 @@ def _extract_html_content(raw: bytes, base_url: str) -> tuple[str, str, list[tup
     return title[:120], "\n".join(deduped), images
 
 
-def fetch_url_page(url: str, chunk_size: int, overlap: int) -> dict:
+def fetch_url_page(url: str, chunk_size: int, overlap: int, timeout=10, max_bytes: int = 4_000_000) -> dict:
     """Fetch a webpage or remote PDF and split its content into searchable chunks."""
     try:
-        final_url, ctype, raw = safe_get(url, timeout=10, max_bytes=4_000_000)
+        final_url, ctype, raw = safe_get(url, timeout=timeout, max_bytes=max_bytes)
         chunks: list[Chunk] = []
         images: list[tuple[str, str]] = []
         title = urlparse(final_url).netloc
@@ -873,14 +940,18 @@ def retrieve_from_chunks(
 def _bing_search_rss(query: str, max_items: int = 5) -> list[dict]:
     """Query Bing Search RSS for live web pages and snippets."""
     try:
-        _, _, raw = safe_get("https://www.bing.com/search", timeout=8, params={"q": query, "format": "rss"})
-        root = ET.fromstring(raw)
+        _, _, raw = safe_get(
+            "https://www.bing.com/search",
+            timeout=(2.5, 3.5),
+            params={"q": query, "format": "rss", "mkt": "en-US", "setlang": "en"},
+        )
+        soup = BeautifulSoup(raw, "lxml-xml")
         out = []
-        for item in root.findall(".//item"):
-            title = (item.findtext("title") or "").strip()
-            link = (item.findtext("link") or "").strip()
-            desc = (item.findtext("description") or "").strip()
-            pub = (item.findtext("pubDate") or "").strip()
+        for item in soup.find_all("item"):
+            title = (item.find("title").get_text(strip=True) if item.find("title") else "").strip()
+            link = (item.find("link").get_text(strip=True) if item.find("link") else "").strip()
+            desc = (item.find("description").get_text(" ", strip=True) if item.find("description") else "").strip()
+            pub = (item.find("pubDate").get_text(strip=True) if item.find("pubDate") else "").strip()
             if title and link.startswith(("http://", "https://")):
                 out.append({"title": title, "url": link, "snippet": desc, "date": pub})
             if len(out) >= max_items:
@@ -890,22 +961,85 @@ def _bing_search_rss(query: str, max_items: int = 5) -> list[dict]:
         return []
 
 
-def _google_news_rss(query: str, max_items: int = 5) -> list[dict]:
-    """Query Google News RSS for fresh news and current affairs."""
+def _decode_bing_url(href: str) -> str:
+    if "bing.com/ck/a" in href:
+        try:
+            u = parse_qs(urlparse(href).query).get("u", [""])[0]
+            if u.startswith("a1") and len(u) > 2:
+                raw_b = u[2:] + "=" * (-len(u[2:]) % 4)
+                decoded = base64.urlsafe_b64decode(raw_b).decode("utf-8", errors="ignore")
+                if decoded.startswith(("http://", "https://")):
+                    return decoded
+        except Exception:
+            pass
+    return href
+
+
+def _bing_html_search(query: str, max_items: int = 6) -> list[dict]:
+    """Query Bing Web Search HTML for organic links, snippets, and instant answer cards."""
+    try:
+        _, _, raw = safe_get(
+            "https://www.bing.com/search",
+            timeout=(3.0, 4.5),
+            params={"q": query, "mkt": "en-US", "setlang": "en"},
+        )
+        soup = BeautifulSoup(raw, "lxml")
+        out: list[dict] = []
+
+        ans = soup.select_one("#b_results .b_ans")
+        if ans:
+            ans_txt = re.sub(r"\s+", " ", ans.get_text(" ", strip=True)).strip()
+            if len(ans_txt) >= 12 and "feedback" not in ans_txt[:20].lower():
+                out.append(
+                    {
+                        "title": f"Bing Instant Answer — {query[:60]}",
+                        "url": f"https://www.bing.com/search?q={requests.utils.quote(query)}",
+                        "snippet": ans_txt[:900],
+                        "date": "",
+                    }
+                )
+
+        for li in soup.select("li.b_algo"):
+            a = li.select_one("h2 a")
+            if not a or not a.get("href"):
+                continue
+            link = _decode_bing_url(a["href"].strip())
+            if not link.startswith(("http://", "https://")):
+                continue
+            title = a.get_text(" ", strip=True)
+            p = li.select_one(".b_caption p") or li.select_one("p")
+            desc = re.sub(r"\s+", " ", p.get_text(" ", strip=True)).strip() if p else ""
+            if title:
+                out.append({"title": title, "url": link, "snippet": desc, "date": ""})
+            if len(out) >= max_items:
+                break
+        return out
+    except Exception:
+        return []
+
+
+def _google_news_rss(query: str, max_items: int = 6) -> list[dict]:
+    """Query Google News RSS for fresh news and current affairs (lenient XML parser)."""
     try:
         _, _, raw = safe_get(
             "https://news.google.com/rss/search",
-            timeout=8,
+            timeout=(3.0, 4.5),
             params={"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"},
+            prefer_ipv4=True,
         )
-        root = ET.fromstring(raw)
+        soup = BeautifulSoup(raw, "lxml-xml")
         out = []
-        for item in root.findall(".//item"):
-            title = (item.findtext("title") or "").strip()
-            link = (item.findtext("link") or "").strip()
-            pub = (item.findtext("pubDate") or "").strip()
-            raw_desc = item.findtext("description") or ""
-            desc = re.sub(r"<[^>]+>", " ", raw_desc).strip()
+        for item in soup.find_all("item"):
+            title = (item.find("title").get_text(strip=True) if item.find("title") else "").strip()
+            link = (item.find("link").get_text(strip=True) if item.find("link") else "").strip()
+            pub = (item.find("pubDate").get_text(strip=True) if item.find("pubDate") else "").strip()
+            src_tag = item.find("source")
+            src_name = src_tag.get_text(strip=True) if src_tag else ""
+            raw_desc = item.find("description").get_text() if item.find("description") else ""
+            desc = re.sub(r"<[^>]+>", " ", raw_desc)
+            desc = re.sub(r"\s+", " ", html.unescape(desc)).strip()
+            if src_name and src_name.lower() not in desc.lower():
+                desc = f"{src_name}: {desc}" if desc else src_name
             if title and link.startswith(("http://", "https://")):
                 out.append({"title": title, "url": link, "snippet": desc, "date": pub})
             if len(out) >= max_items:
@@ -913,6 +1047,387 @@ def _google_news_rss(query: str, max_items: int = 5) -> list[dict]:
         return out
     except Exception:
         return []
+
+
+def _race_first(callables, timeout: float = 5.5):
+    """Run callables concurrently and return the first non-empty truthy result."""
+    if not callables:
+        return None
+    pool = ThreadPoolExecutor(max_workers=len(callables))
+    try:
+        pending = {pool.submit(fn) for fn in callables}
+        deadline = timeout
+        while pending and deadline > 0:
+            t0 = time.monotonic()
+            done, pending = futures_wait(pending, timeout=deadline, return_when=FIRST_COMPLETED)
+            deadline -= max(0.05, time.monotonic() - t0)
+            if not done:
+                break
+            for fut in done:
+                if not fut.exception():
+                    res = fut.result()
+                    if res:
+                        return res
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return None
+
+
+def _probe_date_header(url: str, ipv4: bool = False) -> tuple[datetime, str] | None:
+    if not is_safe_public_url(url):
+        return None
+    if ipv4:
+        with _prefer_ipv4():
+            resp = requests.get(url, headers=_headers_for(url), timeout=(2.5, 3.5), allow_redirects=False)
+    else:
+        resp = requests.get(url, headers=_headers_for(url), timeout=(2.5, 3.5), allow_redirects=False)
+    date_hdr = resp.headers.get("Date")
+    resp.close()
+    if date_hdr:
+        dt = parsedate_to_datetime(date_hdr)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc), url
+    return None
+
+
+_NET_TIME_CACHE = {"offset": None, "src": "", "synced_mono": 0.0}
+_NET_TIME_LOCK = threading.Lock()
+
+
+def _fetch_network_utc() -> tuple[datetime, str]:
+    """Return second-accurate live online UTC time (synced from HTTP Date headers, cached 5m)."""
+    now_mono = time.monotonic()
+    with _NET_TIME_LOCK:
+        if _NET_TIME_CACHE["offset"] is not None and (now_mono - _NET_TIME_CACHE["synced_mono"]) < 300.0:
+            utc_ts = now_mono + _NET_TIME_CACHE["offset"]
+            return datetime.fromtimestamp(utc_ts, tz=timezone.utc), _NET_TIME_CACHE["src"]
+
+    probes = (
+        ("https://www.google.com/generate_204", True),
+        ("https://timeapi.io/api/Time/current/zone?timeZone=UTC", False),
+    )
+    res = _race_first([lambda u=u, v4=v4: _probe_date_header(u, v4) for u, v4 in probes], timeout=4.5)
+    if res is not None:
+        net_dt, src = res
+        with _NET_TIME_LOCK:
+            _NET_TIME_CACHE["offset"] = net_dt.timestamp() - time.monotonic()
+            _NET_TIME_CACHE["src"] = src
+            _NET_TIME_CACHE["synced_mono"] = time.monotonic()
+        return net_dt, src
+    return datetime.now(timezone.utc), ""
+
+
+_COMMON_PLACES = {
+    "india": ("India", "Asia/Kolkata", 20.5937, 78.9629),
+    "chennai": ("Chennai, India", "Asia/Kolkata", 13.0827, 80.2707),
+    "delhi": ("New Delhi, India", "Asia/Kolkata", 28.6139, 77.2090),
+    "mumbai": ("Mumbai, India", "Asia/Kolkata", 19.0760, 72.8777),
+    "bengaluru": ("Bengaluru, India", "Asia/Kolkata", 12.9716, 77.5946),
+    "bangalore": ("Bengaluru, India", "Asia/Kolkata", 12.9716, 77.5946),
+    "hyderabad": ("Hyderabad, India", "Asia/Kolkata", 17.3850, 78.4867),
+    "kolkata": ("Kolkata, India", "Asia/Kolkata", 22.5726, 88.3639),
+    "tokyo": ("Tokyo, Japan", "Asia/Tokyo", 35.6762, 139.6503),
+    "japan": ("Tokyo, Japan", "Asia/Tokyo", 35.6762, 139.6503),
+    "london": ("London, United Kingdom", "Europe/London", 51.5072, -0.1276),
+    "uk": ("London, United Kingdom", "Europe/London", 51.5072, -0.1276),
+    "new york": ("New York, United States", "America/New_York", 40.7128, -74.0060),
+    "los angeles": ("Los Angeles, United States", "America/Los_Angeles", 34.0522, -118.2437),
+    "san francisco": ("San Francisco, United States", "America/Los_Angeles", 37.7749, -122.4194),
+    "chicago": ("Chicago, United States", "America/Chicago", 41.8781, -87.6298),
+    "singapore": ("Singapore", "Asia/Singapore", 1.3521, 103.8198),
+    "dubai": ("Dubai, UAE", "Asia/Dubai", 25.2048, 55.2708),
+    "paris": ("Paris, France", "Europe/Paris", 48.8566, 2.3522),
+    "berlin": ("Berlin, Germany", "Europe/Berlin", 52.5200, 13.4050),
+    "sydney": ("Sydney, Australia", "Australia/Sydney", -33.8688, 151.2093),
+    "toronto": ("Toronto, Canada", "America/Toronto", 43.6532, -79.3832),
+    "seoul": ("Seoul, South Korea", "Asia/Seoul", 37.5665, 126.9780),
+    "beijing": ("Beijing, China", "Asia/Shanghai", 39.9042, 116.4074),
+}
+
+
+def _geocode_place(place: str) -> dict | None:
+    """Resolve a city/country name to latitude, longitude, and IANA timezone (instant common lookup + Open-Meteo)."""
+    q = (place or "").strip()
+    if not q:
+        return None
+    key = q.lower()
+    for ck, (label, tz, lat, lon) in _COMMON_PLACES.items():
+        if ck in key:
+            return {"name": label, "timezone": tz, "latitude": lat, "longitude": lon}
+    try:
+        _, _, raw = safe_get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            timeout=(2.5, 3.5),
+            params={"name": q, "count": 1, "language": "en", "format": "json"},
+        )
+        results = json.loads(raw.decode("utf-8", errors="ignore")).get("results") or []
+        if results:
+            return results[0]
+    except Exception:
+        pass
+    return None
+
+
+def fetch_live_network_time(place: str = "") -> list[Chunk]:
+    """Fetch live online date & time from HTTP servers and convert to local and requested timezones."""
+    net_utc, probe_src = _fetch_network_utc()
+    local_tz = datetime.now().astimezone().tzinfo
+    local_dt = net_utc.astimezone(local_tz)
+    src_note = f"verified online via {probe_src}" if probe_src else "system clock"
+    lines = [
+        f"Current Local Date & Time ({src_note}): {local_dt.strftime('%A, %B %d, %Y at %I:%M:%S %p (%H:%M:%S) %Z UTC%z')}",
+        f"Current UTC Date & Time: {net_utc.strftime('%A, %B %d, %Y at %H:%M:%S UTC')}",
+    ]
+
+    if place:
+        loc = _geocode_place(place)
+        if loc and loc.get("timezone"):
+            tz_name = loc["timezone"]
+            label = ", ".join(p for p in (loc.get("name"), loc.get("admin1"), loc.get("country")) if p)
+            try:
+                target_dt = net_utc.astimezone(ZoneInfo(tz_name))
+                lines.append(
+                    f"Current Date & Time in {label} ({tz_name}): "
+                    f"{target_dt.strftime('%A, %B %d, %Y at %I:%M:%S %p (%H:%M:%S) %Z UTC%z')}"
+                )
+            except Exception:
+                try:
+                    _, _, traw = safe_get(
+                        "https://timeapi.io/api/Time/current/zone",
+                        timeout=5,
+                        params={"timeZone": tz_name},
+                    )
+                    tdata = json.loads(traw.decode("utf-8", errors="ignore"))
+                    lines.append(
+                        f"Current Date & Time in {label} ({tz_name}): "
+                        f"{tdata.get('dayOfWeek', '')}, {tdata.get('date', '')} at {tdata.get('time', '')}"
+                    )
+                except Exception:
+                    pass
+
+    return [
+        Chunk(
+            "Verified Live Online Date & Time",
+            None,
+            "\n".join(lines),
+            url=probe_src or "https://timeapi.io",
+        )
+    ]
+
+
+_WMO_CODES = {
+    0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
+    45: "Fog", 48: "Depositing rime fog",
+    51: "Light drizzle", 53: "Moderate drizzle", 55: "Dense drizzle",
+    61: "Slight rain", 63: "Moderate rain", 65: "Heavy rain",
+    71: "Slight snow", 73: "Moderate snow", 75: "Heavy snow",
+    80: "Rain showers", 81: "Moderate showers", 82: "Violent showers",
+    95: "Thunderstorm", 96: "Thunderstorm with hail", 99: "Severe thunderstorm with hail",
+}
+
+
+def _weather_open_meteo(place: str) -> list[Chunk]:
+    loc = _geocode_place(place)
+    if not loc:
+        return []
+    _, _, raw = safe_get(
+        "https://api.open-meteo.com/v1/forecast",
+        timeout=(4.0, 5.5),
+        params={
+            "latitude": loc["latitude"],
+            "longitude": loc["longitude"],
+            "current": "temperature_2m,relative_humidity_2m,apparent_temperature,wind_speed_10m,weather_code",
+            "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code",
+            "forecast_days": 3,
+            "timezone": loc.get("timezone", "auto"),
+        },
+        prefer_ipv4=True,
+    )
+    data = json.loads(raw.decode("utf-8", errors="ignore"))
+    cur = data.get("current", {})
+    daily = data.get("daily", {})
+    label = ", ".join(p for p in (loc.get("name"), loc.get("admin1"), loc.get("country")) if p)
+    cond = _WMO_CODES.get(cur.get("weather_code"), f"Code {cur.get('weather_code')}")
+    lines = [
+        f"Live Weather in {label} (as of {cur.get('time', 'now')} {data.get('timezone_abbreviation', '')}):",
+        f"Condition: {cond} | Temperature: {cur.get('temperature_2m')}°C (Feels like {cur.get('apparent_temperature')}°C) | Humidity: {cur.get('relative_humidity_2m')}% | Wind: {cur.get('wind_speed_10m')} km/h",
+    ]
+    dates = daily.get("time", [])
+    tmax = daily.get("temperature_2m_max", [])
+    tmin = daily.get("temperature_2m_min", [])
+    rain = daily.get("precipitation_probability_max", [])
+    dcodes = daily.get("weather_code", [])
+    for i, d in enumerate(dates):
+        dcond = _WMO_CODES.get(dcodes[i], "") if i < len(dcodes) else ""
+        lines.append(
+            f"Forecast {d}: {dcond}, High {tmax[i] if i < len(tmax) else '?'}°C / Low {tmin[i] if i < len(tmin) else '?'}°C, Rain prob {rain[i] if i < len(rain) else '?'}%"
+        )
+    return [Chunk(f"Open-Meteo Live Weather — {label}", None, "\n".join(lines), url="https://open-meteo.com")]
+
+
+def _weather_wttr(place: str) -> list[Chunk]:
+    _, _, raw = safe_get(f"https://wttr.in/{requests.utils.quote(place)}", timeout=(4.5, 7.5), params={"format": "j1"}, retry_v4=False)
+    j = json.loads(raw.decode("utf-8", errors="ignore"))
+    cur = (j.get("current_condition") or [{}])[0]
+    if not cur:
+        return []
+    desc = ((cur.get("weatherDesc") or [{}])[0]).get("value", "")
+    txt = (
+        f"Live Weather in {place}: {desc} | Temp {cur.get('temp_C')}°C "
+        f"(Feels like {cur.get('FeelsLikeC')}°C) | Humidity {cur.get('humidity')}% | Wind {cur.get('windspeedKmph')} km/h"
+    )
+    return [Chunk(f"Live Weather — {place}", None, txt, url="https://wttr.in")]
+
+
+def fetch_live_weather(place: str) -> list[Chunk]:
+    """Race Open-Meteo (IPv4 + default) and wttr.in concurrently for fast live weather."""
+    return _race_first([lambda: _weather_open_meteo(place), lambda: _weather_wttr(place)], timeout=10.0) or []
+
+
+def _format_fx_rates(rates: dict, query: str, updated: str, src_url: str, scale: float = 1.0) -> list[Chunk]:
+    tokens = set(re.findall(r"\b[A-Z]{3}\b", (query or "").upper()))
+    majors = ["USD", "INR", "EUR", "GBP", "JPY", "AUD", "CAD", "AED", "SGD", "CNY", "CHF"]
+    norm = {}
+    for k, v in rates.items():
+        try:
+            norm[str(k).upper()] = float(v)
+        except (TypeError, ValueError):
+            continue
+    picks = [c for c in [*tokens, *majors] if c in norm]
+    seen: set[str] = set()
+    ordered = [c for c in picks if not (c in seen or seen.add(c))][:12]
+    if not ordered:
+        return []
+    pairs = ", ".join(f"1 USD = {norm[c] * scale:.4f} {c}" for c in ordered)
+    text = f"Live Foreign Exchange Rates (Updated: {updated or 'live'}):\n{pairs}"
+    return [Chunk("Live Currency Exchange Rates", None, text, url=src_url)]
+
+
+def fetch_live_currency(query: str) -> list[Chunk]:
+    """Race multiple live FX APIs concurrently for reliable exchange rates."""
+    def _er():
+        _, _, raw = safe_get("https://open.er-api.com/v6/latest/USD", timeout=(3.5, 4.5), max_bytes=200_000, retry_v4=False)
+        data = json.loads(raw.decode("utf-8", errors="ignore"))
+        return _format_fx_rates(data.get("rates") or {}, query, data.get("time_last_update_utc", ""), "https://www.exchangerate-api.com")
+
+    def _er_v4():
+        _, _, raw = safe_get("https://open.er-api.com/v6/latest/USD", timeout=(3.5, 4.5), max_bytes=200_000, prefer_ipv4=True)
+        data = json.loads(raw.decode("utf-8", errors="ignore"))
+        return _format_fx_rates(data.get("rates") or {}, query, data.get("time_last_update_utc", ""), "https://www.exchangerate-api.com")
+
+    def _coinbase_fx():
+        _, _, raw = safe_get("https://api.coinbase.com/v2/exchange-rates?currency=USD", timeout=(3.5, 4.5), max_bytes=400_000, prefer_ipv4=True)
+        rates = (json.loads(raw.decode("utf-8", errors="ignore")).get("data") or {}).get("rates") or {}
+        return _format_fx_rates(rates, query, "live", "https://www.coinbase.com")
+
+    def _jsdelivr():
+        _, _, raw = safe_get("https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json", timeout=(3.5, 5.0), max_bytes=400_000, retry_v4=False)
+        data = json.loads(raw.decode("utf-8", errors="ignore"))
+        return _format_fx_rates(data.get("usd") or {}, query, data.get("date", ""), "https://github.com/fawazahmed0/exchange-api")
+
+    return _race_first([_er, _er_v4, _coinbase_fx, _jsdelivr], timeout=8.0) or []
+
+
+_CRYPTO_SYMBOLS = {
+    "bitcoin": ("BTC", "btc-bitcoin"),
+    "btc": ("BTC", "btc-bitcoin"),
+    "ethereum": ("ETH", "eth-ethereum"),
+    "eth": ("ETH", "eth-ethereum"),
+    "solana": ("SOL", "sol-solana"),
+    "sol": ("SOL", "sol-solana"),
+    "dogecoin": ("DOGE", "doge-dogecoin"),
+    "doge": ("DOGE", "doge-dogecoin"),
+    "ripple": ("XRP", "xrp-xrp"),
+    "xrp": ("XRP", "xrp-xrp"),
+    "cardano": ("ADA", "ada-cardano"),
+    "ada": ("ADA", "ada-cardano"),
+    "litecoin": ("LTC", "ltc-litecoin"),
+    "ltc": ("LTC", "ltc-litecoin"),
+    "bnb": ("BNB", "bnb-binance-coin"),
+    "toncoin": ("TON", "ton-toncoin"),
+    "ton": ("TON", "ton-toncoin"),
+}
+
+
+def fetch_live_crypto(target: str) -> list[Chunk]:
+    """Race Coinbase, CoinPaprika, jsDelivr currency-api, and CoinGecko concurrently for live crypto prices."""
+    q = (target or "bitcoin").strip()
+    sym_pair = next((v for k, v in _CRYPTO_SYMBOLS.items() if k in q.lower()), None)
+    tasks = []
+    if sym_pair:
+        sym, paprika_id = sym_pair
+        def _coinbase():
+            _, _, raw = safe_get("https://api.coinbase.com/v2/exchange-rates", timeout=(3.5, 4.5), params={"currency": sym}, prefer_ipv4=True)
+            rates = (json.loads(raw.decode("utf-8", errors="ignore")).get("data") or {}).get("rates") or {}
+            if not rates.get("USD"):
+                return []
+            usd = float(rates["USD"])
+            inr = float(rates["INR"]) if rates.get("INR") else None
+            eur = float(rates["EUR"]) if rates.get("EUR") else None
+            line = f"{sym}: ${usd:,.2f} USD"
+            if inr is not None:
+                line += f" | ₹{inr:,.2f} INR"
+            if eur is not None:
+                line += f" | €{eur:,.2f} EUR"
+            return [Chunk("Coinbase Live Crypto Prices", None, line, url=f"https://www.coinbase.com/price/{sym.lower()}")]
+
+        def _paprika():
+            _, _, raw = safe_get(f"https://api.coinpaprika.com/v1/tickers/{paprika_id}", timeout=(3.5, 5.0), retry_v4=False)
+            pdata = json.loads(raw.decode("utf-8", errors="ignore"))
+            q_usd = ((pdata.get("quotes") or {}).get("USD")) or {}
+            if q_usd.get("price") is None:
+                return []
+            price = float(q_usd["price"])
+            chg24 = q_usd.get("percent_change_24h")
+            chg_s = f" (24h: {chg24:+.2f}%)" if isinstance(chg24, (int, float)) else ""
+            line = f"{pdata.get('name', sym)} ({sym}): ${price:,.2f} USD{chg_s}"
+            return [Chunk("CoinPaprika Live Crypto Prices", None, line, url=f"https://coinpaprika.com/coin/{paprika_id}/")]
+
+        def _jsdelivr_crypto():
+            _, _, raw = safe_get(
+                f"https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/{sym.lower()}.json",
+                timeout=(3.5, 5.0),
+                max_bytes=200_000,
+                retry_v4=False,
+            )
+            data = json.loads(raw.decode("utf-8", errors="ignore"))
+            rates = data.get(sym.lower()) or {}
+            if not rates.get("usd"):
+                return []
+            usd = float(rates["usd"])
+            inr = float(rates["inr"]) if rates.get("inr") else None
+            eur = float(rates["eur"]) if rates.get("eur") else None
+            line = f"{sym} ({data.get('date', 'live')}): ${usd:,.2f} USD"
+            if inr is not None:
+                line += f" | ₹{inr:,.2f} INR"
+            if eur is not None:
+                line += f" | €{eur:,.2f} EUR"
+            return [Chunk("Live Crypto Prices", None, line, url="https://github.com/fawazahmed0/exchange-api")]
+
+        tasks.extend([_coinbase, _paprika, _jsdelivr_crypto])
+
+    def _coingecko():
+        _, _, sraw = safe_get("https://api.coingecko.com/api/v3/search", timeout=(3.5, 4.5), params={"query": q}, retry_v4=False)
+        coins = json.loads(sraw.decode("utf-8", errors="ignore")).get("coins") or []
+        ids = [c["id"] for c in coins[:3] if c.get("id")] or ["bitcoin", "ethereum"]
+        _, _, praw = safe_get(
+            "https://api.coingecko.com/api/v3/simple/price",
+            timeout=(3.5, 4.5),
+            params={"ids": ",".join(ids), "vs_currencies": "usd,inr,eur", "include_24hr_change": "true"},
+            retry_v4=False,
+        )
+        pdata = json.loads(praw.decode("utf-8", errors="ignore"))
+        lines = []
+        for cid, info in pdata.items():
+            chg = info.get("usd_24h_change")
+            chg_s = f" (24h: {chg:+.2f}%)" if isinstance(chg, (int, float)) else ""
+            lines.append(f"{cid}: ${info.get('usd', '?')} USD | ₹{info.get('inr', '?')} INR | €{info.get('eur', '?')} EUR{chg_s}")
+        return [Chunk("CoinGecko Live Crypto Prices", None, "\n".join(lines), url="https://www.coingecko.com")] if lines else []
+
+    if not tasks:
+        tasks.append(_coingecko)
+    return _race_first(tasks, timeout=8.0) or []
 
 
 def _wikipedia_search(query: str, max_items: int = 2) -> list[dict]:
@@ -920,7 +1435,7 @@ def _wikipedia_search(query: str, max_items: int = 2) -> list[dict]:
     try:
         _, _, raw = safe_get(
             "https://en.wikipedia.org/w/api.php",
-            timeout=8,
+            timeout=(2.5, 3.5),
             params={
                 "action": "query",
                 "list": "search",
@@ -928,6 +1443,7 @@ def _wikipedia_search(query: str, max_items: int = 2) -> list[dict]:
                 "srlimit": max_items,
                 "format": "json",
             },
+            prefer_ipv4=True,
         )
         items = json.loads(raw.decode("utf-8", errors="ignore")).get("query", {}).get("search", [])
         out = []
@@ -941,23 +1457,76 @@ def _wikipedia_search(query: str, max_items: int = 2) -> list[dict]:
         return []
 
 
+_STOPWORDS = {
+    "what", "when", "where", "which", "who", "how", "the", "and", "for", "with", "from",
+    "this", "that", "today", "now", "current", "live", "latest", "tell", "give", "show",
+    "right", "time", "date", "rate", "price",
+}
+
+
+def _filter_relevant_items(query: str, items: list[dict], strict_if_live: bool = False) -> list[dict]:
+    """Drop unrelated spam/junk results (e.g. obfuscated search links) that share zero query terms."""
+    tokens = [w for w in re.findall(r"[a-z0-9]{3,}", (query or "").lower()) if w not in _STOPWORDS]
+    if not tokens:
+        return items
+    matched = [
+        it for it in items
+        if any(tok in f"{it.get('title', '')} {it.get('snippet', '')} {it.get('url', '')}".lower() for tok in tokens)
+    ]
+    if matched:
+        return matched
+    return [] if strict_if_live else items
+
+
 def collect_web_knowledge(
-    query: str, is_news: bool, chunk_size: int, overlap: int, top_k: int, min_score: float
+    query: str,
+    is_news: bool,
+    chunk_size: int,
+    overlap: int,
+    top_k: int,
+    min_score: float,
+    realtime_type: str = "general",
+    target_place: str = "",
 ) -> list[tuple[Chunk, float]]:
-    """Search online, crawl top result pages, and return ranked web passage hits."""
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        f_bing = pool.submit(_bing_search_rss, query, 5)
-        f_news = pool.submit(_google_news_rss, query, 5) if is_news else None
-        results = f_bing.result()
-        news_results = f_news.result() if f_news else []
+    """Search online across multiple engines + live real-time feeds, crawl websites, and rank hits."""
+    rt = (realtime_type or "general").lower()
+    place = (target_place or "").strip()
 
-    combined = news_results + results if is_news else results + news_results
-    if not combined:
-        combined = _wikipedia_search(query, 2)
+    pool = ThreadPoolExecutor(max_workers=4)
+    try:
+        f_bing_html = pool.submit(_bing_html_search, query, 6)
+        f_news = pool.submit(_google_news_rss, query, 6)
+        f_time = pool.submit(fetch_live_network_time, place if rt == "date_time" else "")
+        f_extra = None
+        if rt == "weather" and place:
+            f_extra = pool.submit(fetch_live_weather, place)
+        elif rt == "currency":
+            f_extra = pool.submit(fetch_live_currency, f"{query} {place}")
+        elif rt == "crypto":
+            f_extra = pool.submit(fetch_live_crypto, place or query)
 
-    if not combined:
-        return []
+        futs = [f_bing_html, f_news, f_time] + ([f_extra] if f_extra is not None else [])
+        futures_wait(futs, timeout=14.0)
+        bing_html = f_bing_html.result() if f_bing_html.done() and not f_bing_html.exception() else []
+        news_results = f_news.result() if f_news.done() and not f_news.exception() else []
+        live_chunks: list[Chunk] = []
+        if f_time.done() and not f_time.exception():
+            live_chunks.extend(f_time.result())
+        if f_extra is not None and f_extra.done() and not f_extra.exception():
+            live_chunks.extend(f_extra.result())
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
+    if is_news or rt == "news":
+        combined = news_results + bing_html
+    else:
+        combined = bing_html + news_results
+    if not combined and (not live_chunks or rt not in ("date_time", "weather", "currency", "crypto")):
+        combined = _bing_search_rss(query, 5) or _wikipedia_search(query, 2)
+
+    has_rt_answer = rt in ("date_time", "weather", "currency", "crypto") and bool(live_chunks)
+    combined = _filter_relevant_items(f"{query} {place}".strip(), combined, strict_if_live=has_rt_answer)
+    crawl_limit = 2 if has_rt_answer else 3
     snippet_chunks: list[Chunk] = []
     crawl_urls: list[str] = []
     seen_urls: set[str] = set()
@@ -965,7 +1534,11 @@ def collect_web_knowledge(
         u = item["url"]
         if u not in seen_urls:
             seen_urls.add(u)
-            if "news.google.com/rss/articles" not in u and len(crawl_urls) < 3:
+            if (
+                "news.google.com/rss/articles" not in u
+                and "bing.com/search?" not in u
+                and len(crawl_urls) < crawl_limit
+            ):
                 crawl_urls.append(u)
         body = f"{item['title']}. {item['snippet']}".strip()
         if item.get("date"):
@@ -975,15 +1548,25 @@ def collect_web_knowledge(
 
     crawled_chunks: list[Chunk] = []
     if crawl_urls:
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            pages = list(pool.map(lambda u: fetch_url_page(u, chunk_size, overlap), crawl_urls))
-        for page in pages:
-            if page["chunks"]:
-                crawled_chunks.extend(page["chunks"][:6])
+        cpool = ThreadPoolExecutor(max_workers=3)
+        try:
+            cfuts = [
+                cpool.submit(fetch_url_page, u, chunk_size, overlap, (2.5, 4.0), 1_200_000)
+                for u in crawl_urls
+            ]
+            futures_wait(cfuts, timeout=5.5)
+            for fut in cfuts:
+                if fut.done() and not fut.exception():
+                    page = fut.result()
+                    if page["chunks"]:
+                        crawled_chunks.extend(page["chunks"][:6])
+        finally:
+            cpool.shutdown(wait=False, cancel_futures=True)
 
-    ranked_crawled = retrieve_from_chunks(crawled_chunks, query, max(top_k, 4), min_score, ensure_top=3)
-    merged = ranked_crawled + [(c, 0.45) for c in snippet_chunks[:4]]
-    return merged[: max(top_k + 2, 6)]
+    live_hits = [(c, 0.98) for c in live_chunks]
+    ranked_crawled = retrieve_from_chunks(crawled_chunks, query, max(top_k, 5), min_score, ensure_top=4)
+    merged = live_hits + ranked_crawled + [(c, 0.50) for c in snippet_chunks[:4]]
+    return merged[: max(top_k + 4, 8)]
 
 
 def _bing_image_candidates(query: str, limit: int = 12) -> list[tuple[str, str]]:
@@ -1225,17 +1808,23 @@ def plan_query(
     has_web_history: bool,
     has_uploaded_images: bool = False,
 ) -> dict:
-    """Use the LLM to understand natural intent (web search, attached links, image reading, image fetching)."""
+    """Use the LLM to understand natural intent (live web search, date/time, weather, FX, links, images)."""
     now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
     recent_ctx = "\n".join(f"{m['role']}: {m['content'][:220]}" for m in history[-4:])
     planner_system = (
         "You are a query router for Atlas. Atlas can:\n"
         "1. Read attached URLs directly.\n"
-        "2. Search live websites and news when need_web_search=true.\n"
+        "2. Search live websites, news, verified live online date/time, weather, exchange rates, crypto/prices, and current events when need_web_search=true.\n"
         "3. Automatically search websites, download real image files, and display them directly in the chat UI "
         "with Download buttons whenever want_images=true.\n"
         "4. Read, understand, and extract/transcribe text from images uploaded or attached by the user when use_uploaded_images=true.\n\n"
         "Rules:\n"
+        "- ALWAYS set need_web_search=true when the user asks for today's date, current day/time, current time in a city/country, "
+        "weather/forecast, live prices (stocks, gold, fuel, crypto), currency conversion, news, current affairs, sports scores, "
+        "recent events/releases, current role holders, or anything needing live internet search—EVEN IF local documents are uploaded "
+        "(unless the user is explicitly asking only about their uploaded document or attached image).\n"
+        "- Classify realtime_type as one of: 'date_time', 'weather', 'currency', 'crypto', 'news', 'general', or 'none'.\n"
+        "- Set target_place to the relevant city/country/location or coin/currency symbol when applicable (else '').\n"
         "- Set use_uploaded_images=true when user-uploaded/attached images are available and the user asks about, "
         "refers to, translates, summarizes, or wants text extracted/read from an uploaded/attached image, photo, screenshot, or diagram.\n"
         "- NEVER set want_images=true when the user is asking to read, describe, answer from, or extract text from their own uploaded/attached image.\n"
@@ -1246,29 +1835,33 @@ def plan_query(
         "- If the user asks for BOTH factual/news info AND web images, set both need_web_search=true and want_images=true.\n"
         "- Output ONLY valid JSON.\n\n"
         "Examples:\n"
+        'Query: "what is today\'s date and time right now?" -> '
+        '{"need_web_search": true, "search_query": "current date and time today", "is_news": false, "realtime_type": "date_time", "target_place": "", "want_images": false, "image_query": "", "image_count": 4, "use_web_history": false, "use_uploaded_images": false}\n'
+        'Query: "what is the current time and weather in Tokyo?" -> '
+        '{"need_web_search": true, "search_query": "current time and weather in Tokyo", "is_news": false, "realtime_type": "weather", "target_place": "Tokyo", "want_images": false, "image_query": "", "image_count": 4, "use_web_history": false, "use_uploaded_images": false}\n'
         'Query: "show me pictures of golden retrievers" -> '
-        '{"need_web_search": false, "search_query": "", "is_news": false, "want_images": true, "image_query": "golden retriever", "image_count": 4, "use_web_history": false, "use_uploaded_images": false}\n'
+        '{"need_web_search": false, "search_query": "", "is_news": false, "realtime_type": "none", "target_place": "", "want_images": true, "image_query": "golden retriever", "image_count": 4, "use_web_history": false, "use_uploaded_images": false}\n'
         'Query: "extract the text from this image" (with uploaded image available) -> '
-        '{"need_web_search": false, "search_query": "", "is_news": false, "want_images": false, "image_query": "", "image_count": 4, "use_web_history": false, "use_uploaded_images": true}\n'
-        'Query: "give me 2 photos of Mount Fuji and tell me its height" -> '
-        '{"need_web_search": true, "search_query": "Mount Fuji height", "is_news": false, "want_images": true, "image_query": "Mount Fuji", "image_count": 2, "use_web_history": false, "use_uploaded_images": false}\n'
+        '{"need_web_search": false, "search_query": "", "is_news": false, "realtime_type": "none", "target_place": "", "want_images": false, "image_query": "", "image_count": 4, "use_web_history": false, "use_uploaded_images": true}\n'
         'Query: "what is the latest news on AI?" -> '
-        '{"need_web_search": true, "search_query": "latest AI news", "is_news": true, "want_images": false, "image_query": "", "image_count": 4, "use_web_history": false, "use_uploaded_images": false}'
+        '{"need_web_search": true, "search_query": "latest AI news", "is_news": true, "realtime_type": "news", "target_place": "", "want_images": false, "image_query": "", "image_count": 4, "use_web_history": false, "use_uploaded_images": false}'
     )
     planner_prompt = (
-        f"Current date/time: {now_str}\n"
+        f"Local system clock (unverified): {now_str}\n"
         f"Local text documents uploaded: {has_docs}\n"
         f"User-uploaded/attached images available: {has_uploaded_images}\n"
         f"URLs in current message: {urls}\n"
         f"Previously visited URLs in session: {has_web_history}\n"
         f"Recent conversation:\n{recent_ctx or '(none)'}\n\n"
         f"User query: {question}\n\n"
-        "Return JSON with keys: need_web_search, search_query, is_news, want_images, image_query, image_count, use_web_history, use_uploaded_images."
+        "Return JSON with keys: need_web_search, search_query, is_news, realtime_type, target_place, want_images, image_query, image_count, use_web_history, use_uploaded_images."
     )
     fallback = {
         "need_web_search": (not has_docs and not has_uploaded_images and not urls and not has_web_history),
         "search_query": URL_RE.sub("", question).strip() or question,
         "is_news": False,
+        "realtime_type": "general",
+        "target_place": "",
         "want_images": False,
         "image_query": "",
         "image_count": 4,
@@ -1282,7 +1875,7 @@ def plan_query(
     raw = ""
     for use_json_mode in (True, False):
         try:
-            kwargs = {"model": model, "messages": msgs, "temperature": 0.0, "max_tokens": 260}
+            kwargs = {"model": model, "messages": msgs, "temperature": 0.0, "max_tokens": 300}
             if use_json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
             resp = client.chat.completions.create(**kwargs)
@@ -1300,10 +1893,15 @@ def plan_query(
         img_q = str(parsed.get("image_query") or "").strip()
         if want_img and not img_q and not urls:
             img_q = URL_RE.sub("", question).strip() or question
+        rt = str(parsed.get("realtime_type") or "general").strip().lower()
+        if rt not in ("date_time", "weather", "currency", "crypto", "news", "general", "none"):
+            rt = "general"
         return {
             "need_web_search": bool(parsed.get("need_web_search", fallback["need_web_search"])),
             "search_query": str(parsed.get("search_query") or fallback["search_query"]).strip(),
-            "is_news": bool(parsed.get("is_news", False)),
+            "is_news": bool(parsed.get("is_news", rt == "news")),
+            "realtime_type": rt,
+            "target_place": str(parsed.get("target_place") or "").strip(),
             "want_images": want_img,
             "image_query": img_q,
             "image_count": max(1, min(int(parsed.get("image_count") or 4), 6)),
@@ -1419,8 +2017,9 @@ def build_messages(
             )
         else:
             rule = (
-                "Use the numbered context passages (from uploaded documents, attached links, and live web pages) "
-                "to answer thoroughly and accurately. Perform whatever task the user asked on the collected content."
+                "Use the numbered live web, real-time data, attached links, and document context passages as your "
+                "primary source of truth (over any older training memory). State exact dates, times, numbers, and live details "
+                "clearly and cite supporting passages inline as [1], [2]."
             )
         system = (
             f"You are Atlas, an intelligent document and web research assistant. Current local date/time: {now_str}.\n"
@@ -1894,12 +2493,7 @@ def generate_reply(
                 )
                 has_web_context = True
 
-            # 3. Local uploaded document RAG
-            if has_docs and not (plan.get("want_images") and not plan.get("need_web_search") and not urls):
-                doc_hits = retrieve(index, question, st.session_state.top_k, st.session_state.min_score)
-                hits.extend(doc_hits)
-
-            # 4. Live online search & website collection for current affairs, news, time, general web queries
+            # 3. Live online search & real-time website collection (date/time, weather, FX, crypto, news, web queries)
             if plan.get("need_web_search"):
                 search_q = plan.get("search_query") or question
                 with st.spinner("Searching the web..."):
@@ -1910,10 +2504,17 @@ def generate_reply(
                         min(st.session_state.chunk_overlap, st.session_state.chunk_size - 10),
                         st.session_state.top_k,
                         0.0,
+                        realtime_type=plan.get("realtime_type", "general"),
+                        target_place=plan.get("target_place", ""),
                     )
                 if web_hits:
                     hits.extend(web_hits)
                     has_web_context = True
+
+            # 4. Local uploaded document RAG
+            if has_docs and not (plan.get("want_images") and not plan.get("need_web_search") and not urls):
+                doc_hits = retrieve(index, question, st.session_state.top_k, st.session_state.min_score)
+                hits.extend(doc_hits)
 
             # 5. Direct downloadable images when user asks for images
             images: list[dict] = []
