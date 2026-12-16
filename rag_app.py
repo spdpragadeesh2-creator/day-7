@@ -2,7 +2,7 @@
 Atlas | Document Q&A (RAG) - Streamlit + Groq.
 
 Run:
-    pip install streamlit groq pypdf scikit-learn numpy
+    pip install streamlit groq pypdf scikit-learn numpy requests beautifulsoup4 lxml pillow
     export GROQ_API_KEY="your_key"      # or put it in .streamlit/secrets.toml
     streamlit run rag_app.py
 
@@ -10,239 +10,164 @@ Pipeline: upload -> extract text -> overlapping chunks -> TF-IDF index (word + b
 -> cosine retrieval -> grounded prompt with numbered sources -> streamed answer.
 """
 
+import base64
 import hashlib
 import html
 import io
+import ipaddress
+import json
 import os
 import re
+import socket
+import xml.etree.ElementTree as ET
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime
+from urllib.parse import urljoin, urlparse
 
 import numpy as np
+import requests
 import streamlit as st
+from bs4 import BeautifulSoup
 from groq import Groq
+from PIL import Image, ImageOps
 from pypdf import PdfReader
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 st.set_page_config(
-    page_title="Atlas | Document Q&A",
+    page_title="Atlas",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 EXCLUDED_MODEL_KEYS = ("whisper", "tts", "guard", "safeguard", "orpheus")
 DEFAULT_MODEL = "llama-3.1-8b-instant"
-NAV_ITEMS = [
-    ("Chat", ":material/chat_bubble_outline:"),
-    ("Documents", ":material/description:"),
-    ("History", ":material/history:"),
-    ("Settings", ":material/settings:"),
-]
+IMAGE_EXTS = ("png", "jpg", "jpeg", "webp", "gif")
+DOC_EXTS = ("pdf", "txt", "md")
+ALL_UPLOAD_EXTS = [*DOC_EXTS, *IMAGE_EXTS]
+VISION_MODEL_CANDIDATES = (
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+)
 
 # --------------------------------------------------------------------------- #
-# Design System CSS (Light SaaS Workspace + Dark Navy Sidebar, Inter font)
+# Design System CSS — ChatGPT Light Mode Minimalist Interface
 # --------------------------------------------------------------------------- #
 CSS = """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
 :root {
-  --sidebar-bg: #101D3B;
-  --sidebar-input: #1C2B49;
-  --sidebar-text: #F8FAFC;
-  --sidebar-muted: #94A3B8;
-  --sidebar-border: #334155;
-
-  --primary: #1D4ED8;
-  --primary-active: #2048CC;
-  --primary-hover: #1E40AF;
-  --primary-soft: #DBEAFE;
-
-  --workspace-bg: #F8F9FC;
-  --header-bg: #F1F3FA;
-  --card-bg: #FFFFFF;
-  --text-primary: #0F172A;
-  --text-secondary: #64748B;
-  --border-main: #E2E8F0;
-  --border-input: #CBD5E1;
-
-  --success: #16A34A;
-  --success-bg: #DCFCE7;
-  --danger: #EF4444;
-  --danger-bg: #FEE2E2;
-  --purple: #7C3AED;
-  --purple-bg: #EDE9FE;
-  --teal: #0D9488;
-  --teal-bg: #CCFBF1;
-
-  --radius-sm: 8px;
-  --radius-md: 10px;
-  --radius-card: 12px;
-  --radius-lg: 16px;
-
-  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
-  --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.05);
-  --shadow-composer: 0 4px 16px rgba(15, 23, 42, 0.07);
+  --bg-main: #FFFFFF;
+  --bg-sidebar: #F9F9F9;
+  --bg-user-bubble: #F4F4F4;
+  --bg-hover: #ECECEC;
+  --text-primary: #0D0D0D;
+  --text-secondary: #676767;
+  --icon-muted: #737373;
+  --border-light: #E5E5E5;
+  --send-bg: #000000;
+  --chat-max-w: 768px;
 }
 
 html, body, .stApp, button, input, textarea, select,
 .stMarkdown p, .stMarkdown li, [data-testid="stSidebar"] {
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif !important;
+  font-family: 'Inter', 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif !important;
   -webkit-font-smoothing: antialiased;
+  color: var(--text-primary);
 }
 
 .stApp {
-  background-color: var(--workspace-bg);
-  color: var(--text-primary);
+  background-color: var(--bg-main) !important;
+  color: var(--text-primary) !important;
   overflow-x: hidden;
 }
 
-/* Keep Streamlit's sidebar expand/collapse button accessible while hiding top chrome clutter */
+/* Minimal top header bar: keep sidebar expand toggle accessible, hide only Streamlit menu/actions/footer */
 header[data-testid="stHeader"] {
-  background: transparent;
-  height: 0;
+  background: transparent !important;
   pointer-events: none;
 }
 
-header[data-testid="stHeader"] button {
-  pointer-events: auto;
+header[data-testid="stHeader"] button,
+[data-testid="stExpandSidebarButton"],
+[data-testid="stExpandSidebarButton"] button {
+  pointer-events: auto !important;
+  visibility: visible !important;
 }
 
-#MainMenu, footer {
-  visibility: hidden;
+[data-testid="stExpandSidebarButton"] button,
+[data-testid="stSidebarCollapseButton"] button {
+  color: var(--icon-muted) !important;
+  border-radius: 8px !important;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+[data-testid="stExpandSidebarButton"] button:hover,
+[data-testid="stSidebarCollapseButton"] button:hover {
+  background-color: var(--bg-hover) !important;
+  color: var(--text-primary) !important;
+}
+
+#MainMenu,
+footer,
+[data-testid="stMainMenu"],
+[data-testid="stToolbarActions"] {
+  display: none !important;
 }
 
 .stMainBlockContainer,
 .block-container {
-  padding-top: 0 !important;
-  padding-bottom: 0 !important;
-  padding-left: 0 !important;
-  padding-right: 0 !important;
-  max-width: 100% !important;
-  width: 100% !important;
-}
-
-/* Remove extra horizontal gutter and top gap above the header */
-.stMain > div {
-  padding-left: 0 !important;
-  padding-right: 0 !important;
-  padding-top: 0 !important;
-}
-
-.stMainBlockContainer > div > div[data-testid="stVerticalBlock"] {
-  gap: 0 !important;
+  max-width: var(--chat-max-w) !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  padding-top: 1.5rem !important;
+  padding-bottom: 1.5rem !important;
+  padding-left: 16px !important;
+  padding-right: 16px !important;
 }
 
 /* ------------------------------------------------------------------------- */
-/* Left Navigation Sidebar (#101D3B, ~18% / 260-285px)                       */
+/* Collapsible ChatGPT-style Sidebar (#F9F9F9, 260px)                        */
 /* ------------------------------------------------------------------------- */
 section[data-testid="stSidebar"] {
-  background-color: var(--sidebar-bg) !important;
-  border-right: 1px solid var(--sidebar-border) !important;
-  width: clamp(260px, 18vw, 286px) !important;
-  min-width: 260px !important;
+  background-color: var(--bg-sidebar) !important;
 }
 
-section[data-testid="stSidebar"] > div:first-child {
-  padding: 16px 16px 14px 16px;
+section[data-testid="stSidebar"][data-collapsed="false"] {
+  border-right: 1px solid var(--border-light) !important;
+  width: 260px !important;
+  min-width: 260px !important;
+  max-width: min(260px, 85vw) !important;
+}
+
+section[data-testid="stSidebar"][data-collapsed="true"] {
+  width: 0px !important;
+  min-width: 0px !important;
+  max-width: 0px !important;
+  border-right: none !important;
+  overflow: hidden !important;
+}
+
+section[data-testid="stSidebar"] [data-testid="stSidebarHeader"] {
+  padding: 12px 12px 2px 12px !important;
+  margin-bottom: 0 !important;
 }
 
 section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {
-  display: flex;
-  flex-direction: column;
-  padding-top: 0.4rem !important;
+  padding: 4px 12px 16px 12px !important;
 }
 
 section[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
-  gap: 0.45rem !important;
+  gap: 0.35rem !important;
 }
 
-section[data-testid="stSidebar"] label,
-section[data-testid="stSidebar"] p,
-section[data-testid="stSidebar"] span {
-  color: var(--sidebar-text);
+section[data-testid="stSidebar"] * {
+  color: var(--text-primary);
 }
 
-.sidebar-brand {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 2px 6px 12px 6px;
-}
-
-.atlas-wordmark {
-  font-size: 28px;
-  font-weight: 700;
-  line-height: 1.1;
-  color: var(--sidebar-text);
-  letter-spacing: -0.02em;
-}
-
-/* Sidebar Nav Buttons: 44px height, 10px radius, 16px px, 14px gap, LEFT-aligned */
-section[data-testid="stSidebar"] div[data-testid="stButton"] > button {
-  min-height: 42px !important;
-  height: 42px !important;
-  padding: 0 16px !important;
-  border-radius: var(--radius-md) !important;
-  display: flex !important;
-  align-items: center !important;
-  justify-content: flex-start !important;
-  text-align: left !important;
-  width: 100% !important;
-  gap: 14px !important;
-  font-size: 15px !important;
-  font-weight: 500 !important;
-  box-shadow: none !important;
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
-section[data-testid="stSidebar"] div[data-testid="stButton"] > button > div {
-  display: flex !important;
-  align-items: center !important;
-  justify-content: flex-start !important;
-  width: 100% !important;
-  gap: 14px !important;
-}
-
-section[data-testid="stSidebar"] div[data-testid="stButton"] > button p {
-  margin: 0 !important;
-  text-align: left !important;
-  font-size: 15px !important;
-  font-weight: 500 !important;
-}
-
-section[data-testid="stSidebar"] div[data-testid="stButton"] > button span[data-testid="stIconMaterial"] {
-  font-size: 20px !important;
-}
-
-section[data-testid="stSidebar"] div[data-testid="stButton"] > button[kind="primary"],
-section[data-testid="stSidebar"] div[data-testid="stButton"] > button[data-testid="stBaseButton-primary"] {
-  background-color: var(--primary-active) !important;
-  border: 1px solid var(--primary-active) !important;
-  color: #FFFFFF !important;
-}
-
-section[data-testid="stSidebar"] div[data-testid="stButton"] > button[kind="primary"]:hover,
-section[data-testid="stSidebar"] div[data-testid="stButton"] > button[data-testid="stBaseButton-primary"]:hover {
-  background-color: var(--primary-hover) !important;
-  border-color: var(--primary-hover) !important;
-}
-
-section[data-testid="stSidebar"] div[data-testid="stButton"] > button[kind="secondary"],
-section[data-testid="stSidebar"] div[data-testid="stButton"] > button[data-testid="stBaseButton-secondary"] {
-  background-color: transparent !important;
-  border: 1px solid transparent !important;
-  color: #CBD5E1 !important;
-}
-
-section[data-testid="stSidebar"] div[data-testid="stButton"] > button[kind="secondary"]:hover,
-section[data-testid="stSidebar"] div[data-testid="stButton"] > button[data-testid="stBaseButton-secondary"]:hover {
-  background-color: rgba(255, 255, 255, 0.06) !important;
-  color: var(--sidebar-text) !important;
-}
-
-/* Prevent Streamlit markdown negative-margin collapse inside sidebar */
 section[data-testid="stSidebar"] [data-testid="stElementContainer"],
 section[data-testid="stSidebar"] [data-testid="stMarkdown"],
 section[data-testid="stSidebar"] [data-testid="stMarkdown"] > div,
@@ -251,626 +176,424 @@ section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] {
   margin-bottom: 0 !important;
 }
 
-.sidebar-divider {
-  height: 1px;
-  background-color: var(--sidebar-border);
-  margin: 8px 0 10px 0;
+.sb-brand {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-primary);
+  padding: 4px 8px 10px 8px;
+  letter-spacing: -0.01em;
 }
 
-.config-heading {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--sidebar-muted);
-  margin: 0 0 4px 2px;
-  line-height: 1.4;
-}
-
-.cfg-label {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 14px;
-  font-weight: 500;
-  color: #CBD5E1;
-  padding: 6px 0 4px 2px;
+.sb-section-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  padding: 10px 8px 4px 8px;
   margin: 0;
   line-height: 1.4;
 }
 
-.cfg-label-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
+.sb-muted {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  padding: 4px 8px;
 }
 
-.cfg-temp-val {
-  color: var(--sidebar-text);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
+.sb-divider {
+  height: 1px;
+  background-color: var(--border-light);
+  margin: 8px 4px;
 }
 
-/* Hide Streamlit's duplicate thumb value above temperature slider */
-section[data-testid="stSidebar"] [data-testid="stSliderThumbValue"] {
-  display: none !important;
+/* Minimalist sidebar buttons (transparent bg, #ECECEC hover, no colorful pills) */
+section[data-testid="stSidebar"] div[data-testid="stButton"] > button,
+section[data-testid="stSidebar"] div[data-testid="stDownloadButton"] > button,
+section[data-testid="stSidebar"] [data-testid="stPopover"] > button {
+  background-color: transparent !important;
+  border: none !important;
+  border-radius: 8px !important;
+  min-height: 36px !important;
+  height: auto !important;
+  padding: 6px 10px !important;
+  font-size: 14px !important;
+  font-weight: 400 !important;
+  color: var(--text-primary) !important;
+  box-shadow: none !important;
+  justify-content: flex-start !important;
+  text-align: left !important;
+  width: 100% !important;
+  transition: background-color 150ms ease;
 }
 
-section[data-testid="stSidebar"] [data-testid="stSliderTickBarMin"],
-section[data-testid="stSidebar"] [data-testid="stSliderTickBarMax"] {
-  display: none !important;
+section[data-testid="stSidebar"] div[data-testid="stButton"] > button > div,
+section[data-testid="stSidebar"] div[data-testid="stDownloadButton"] > button > div,
+section[data-testid="stSidebar"] [data-testid="stPopover"] > button > div {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 8px !important;
+  width: 100% !important;
 }
 
-/* Sidebar Inputs (#1C2B49, #334155 border, 40px height, 8px radius) */
+section[data-testid="stSidebar"] div[data-testid="stButton"] > button p,
+section[data-testid="stSidebar"] div[data-testid="stDownloadButton"] > button p,
+section[data-testid="stSidebar"] [data-testid="stPopover"] > button p {
+  margin: 0 !important;
+  font-size: 14px !important;
+  font-weight: 400 !important;
+  color: var(--text-primary) !important;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+section[data-testid="stSidebar"] div[data-testid="stButton"] > button:hover,
+section[data-testid="stSidebar"] div[data-testid="stDownloadButton"] > button:hover,
+section[data-testid="stSidebar"] [data-testid="stPopover"] > button:hover {
+  background-color: var(--bg-hover) !important;
+}
+
+section[data-testid="stSidebar"] div[data-testid="stButton"] > button[kind="primary"],
+section[data-testid="stSidebar"] div[data-testid="stButton"] > button[data-testid="stBaseButton-primary"] {
+  background-color: var(--bg-hover) !important;
+  font-weight: 500 !important;
+}
+
+section[data-testid="stSidebar"] [data-testid="stIconMaterial"] {
+  color: var(--icon-muted) !important;
+  font-size: 17px !important;
+}
+
+/* Sidebar inputs & settings */
 section[data-testid="stSidebar"] [data-baseweb="input"],
 section[data-testid="stSidebar"] [data-baseweb="select"] > div {
-  background-color: var(--sidebar-input) !important;
-  border: 1px solid var(--sidebar-border) !important;
-  border-radius: var(--radius-sm) !important;
-  min-height: 40px !important;
-  color: var(--sidebar-text) !important;
-}
-
-section[data-testid="stSidebar"] [data-baseweb="input"] input {
-  color: var(--sidebar-text) !important;
-  font-size: 14px !important;
-  padding-left: 12px !important;
-  padding-right: 12px !important;
-}
-
-section[data-testid="stSidebar"] [data-baseweb="select"] span,
-section[data-testid="stSidebar"] [data-baseweb="select"] div {
-  color: var(--sidebar-text) !important;
-  font-size: 14px !important;
+  background-color: #FFFFFF !important;
+  border: 1px solid var(--border-light) !important;
+  border-radius: 10px !important;
+  min-height: 36px !important;
+  font-size: 13.5px !important;
 }
 
 section[data-testid="stSidebar"] [data-baseweb="input"]:focus-within,
 section[data-testid="stSidebar"] [data-baseweb="select"] > div:focus-within {
-  border-color: #3B82F6 !important;
-}
-
-/* Blue Temperature Slider with Light Thumb */
-section[data-testid="stSidebar"] [data-baseweb="slider"] div[role="slider"] {
-  background-color: var(--sidebar-text) !important;
-  border: 2px solid #3B82F6 !important;
-  width: 14px !important;
-  height: 14px !important;
+  border-color: #B4B4B4 !important;
 }
 
 section[data-testid="stSidebar"] [data-testid="stExpander"] {
-  background-color: rgba(28, 43, 73, 0.55) !important;
-  border: 1px solid var(--sidebar-border) !important;
-  border-radius: var(--radius-sm) !important;
-  margin-top: 4px;
-}
-
-section[data-testid="stSidebar"] [data-testid="stExpander"] summary {
-  color: #CBD5E1 !important;
-  font-size: 13px !important;
-  font-weight: 500 !important;
-}
-
-/* Bottom Sidebar Brand Card */
-.sidebar-brand-card {
-  position: relative;
-  overflow: hidden;
-  margin-top: 12px;
-  padding: 14px 16px;
-  border-radius: 14px;
-  background: linear-gradient(155deg, #162B5A 0%, #173570 100%);
-  border: 1px solid rgba(59, 130, 246, 0.28);
-}
-
-.sidebar-brand-wave {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  width: 100%;
-  height: 36px;
-  pointer-events: none;
-}
-
-.brand-card-top {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 8px;
-}
-
-.brand-card-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
-  background: rgba(59, 130, 246, 0.28);
-  border: 1px solid rgba(147, 197, 253, 0.25);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.brand-card-title {
-  font-size: 15px;
-  font-weight: 700;
-  color: #FFFFFF;
-  line-height: 1.15;
-}
-
-.brand-card-sub {
-  font-size: 12px;
-  font-weight: 500;
-  color: #BFDBFE;
-  margin-top: 1px;
-}
-
-.brand-card-desc {
-  position: relative;
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.4;
-  color: #E2E8F0;
-}
-
-/* ------------------------------------------------------------------------- */
-/* Application Header (#F1F3FA, 72-80px height, 32px px, 1px #E2E8F0 bottom) */
-/* ------------------------------------------------------------------------- */
-.app-header-left {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.header-accent-bar {
-  width: 3px;
-  height: 22px;
-  border-radius: 2px;
-  background-color: var(--primary);
-  flex-shrink: 0;
-}
-
-.header-title {
-  font-size: 22px !important;
-  font-weight: 600 !important;
-  color: var(--text-primary) !important;
-  margin: 0 !important;
-  line-height: 1.25 !important;
-  white-space: nowrap;
-}
-
-/* Header Action Row spanning full main width */
-.st-key-app_header_bar {
-  background-color: var(--header-bg);
-  border-bottom: 1px solid var(--border-main);
-  min-height: 74px;
-  padding: 14px 28px 14px 32px;
-  display: flex;
-  justify-content: center;
-}
-
-/* Keep header buttons crisp & single-line */
-.st-key-app_header_bar button {
-  white-space: nowrap !important;
-  min-height: 36px !important;
-  padding: 0 12px !important;
-}
-
-/* ------------------------------------------------------------------------- */
-/* Main Workspace & Right Document Panel Proportions                         */
-/* ------------------------------------------------------------------------- */
-div[data-testid="stHorizontalBlock"]:has(.doc-panel-anchor) {
-  gap: 0 !important;
-}
-
-div[data-testid="stHorizontalBlock"]:has(.doc-panel-anchor) > div[data-testid="stColumn"]:nth-child(2) {
-  background-color: var(--workspace-bg);
-  border-left: 1px solid var(--border-main);
-  padding: 20px !important;
-  min-height: calc(100vh - 76px);
-}
-
-div[data-testid="stHorizontalBlock"]:has(.doc-panel-anchor) > div[data-testid="stColumn"]:nth-child(1) {
-  padding: 16px 28px 12px 28px !important;
-  position: relative;
-}
-
-/* ------------------------------------------------------------------------- */
-/* Welcome Screen (Centered, 150px SVG doc, 32px heading, 3 feature cards)   */
-/* ------------------------------------------------------------------------- */
-.welcome-stage {
-  position: relative;
-  min-height: calc(100vh - 208px);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  text-align: center;
-  padding: 12px 16px 32px 16px;
-  overflow: hidden;
-  border-radius: var(--radius-lg);
-}
-
-.welcome-waves {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  width: 100%;
-  height: 150px;
-  pointer-events: none;
-  z-index: 0;
-}
-
-.welcome-content {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  width: 100%;
-}
-
-.welcome-svg-wrap {
-  margin-bottom: 16px;
-}
-
-.welcome-heading {
-  font-size: 32px !important;
-  font-weight: 700 !important;
-  line-height: 1.2 !important;
-  color: var(--text-primary) !important;
-  margin: 0 0 10px 0 !important;
-  letter-spacing: -0.02em !important;
-}
-
-.welcome-heading span {
-  color: var(--primary) !important;
-}
-
-.welcome-sub {
-  font-size: 15px !important;
-  font-weight: 400 !important;
-  line-height: 1.55 !important;
-  color: var(--text-secondary) !important;
-  max-width: 540px;
-  margin: 0 0 24px 0 !important;
-}
-
-.feature-cards-row {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 18px;
-  width: 100%;
-  max-width: 660px;
-}
-
-.f-card {
-  background-color: var(--card-bg);
-  border: 1px solid var(--border-main);
-  border-radius: var(--radius-lg);
-  padding: 20px 16px;
-  min-height: 138px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  box-shadow: var(--shadow-xs);
-  transition: border-color 0.16s ease, box-shadow 0.16s ease;
-}
-
-.f-card:hover {
-  border-color: #CBD5E1;
-  box-shadow: var(--shadow-sm);
-}
-
-.f-icon-box {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: 12px;
-}
-
-.f-icon-blue { background-color: var(--primary-soft); }
-.f-icon-purple { background-color: var(--purple-bg); }
-.f-icon-teal { background-color: var(--teal-bg); }
-
-.f-title {
-  font-size: 16px !important;
-  font-weight: 600 !important;
-  color: var(--text-primary) !important;
-  margin: 0 0 4px 0 !important;
-}
-
-.f-sub {
-  font-size: 13px !important;
-  font-weight: 400 !important;
-  color: var(--text-secondary) !important;
-  margin: 0 !important;
-}
-
-/* ------------------------------------------------------------------------- */
-/* Right Document Panel Components                                           */
-/* ------------------------------------------------------------------------- */
-.doc-panel-title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 40px;
-}
-
-.doc-panel-heading {
-  font-size: 20px !important;
-  font-weight: 600 !important;
-  color: var(--text-primary) !important;
-  margin: 0 !important;
-  padding: 0 !important;
-  line-height: 1.2 !important;
-  white-space: nowrap;
-}
-
-/* Filter Pills: All, PDF, TXT, MD (Streamlit stButtonGroup) */
-div[data-testid="stButtonGroup"],
-div[data-testid="stButtonGroup"] > div {
-  display: flex !important;
-  flex-wrap: wrap !important;
-  gap: 6px !important;
-  max-width: 100% !important;
-  overflow: visible !important;
-}
-
-div[data-testid="stButtonGroup"] button {
-  background-color: var(--card-bg) !important;
-  border: 1px solid var(--border-main) !important;
-  color: var(--text-secondary) !important;
-  border-radius: 999px !important;
-  font-size: 13px !important;
-  font-weight: 500 !important;
-  padding: 4px 11px !important;
-  min-height: 30px !important;
-  height: 30px !important;
-  white-space: nowrap !important;
-}
-
-div[data-testid="stButtonGroup"] button[aria-checked="true"],
-div[data-testid="stButtonGroup"] button[aria-pressed="true"],
-div[data-testid="stButtonGroup"] button[kind="pillsActive"],
-div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-pillsActive"] {
-  background-color: var(--primary-soft) !important;
-  border-color: #BFDBFE !important;
-  color: var(--primary) !important;
-  font-weight: 600 !important;
-}
-
-/* Document Cards: #FFFFFF, #E2E8F0 border, 12px radius, 68px min-height, 14px padding */
-.doc-item-card {
-  background-color: var(--card-bg);
-  border: 1px solid var(--border-main);
-  border-radius: var(--radius-card);
-  min-height: 68px;
-  padding: 14px;
-  margin-bottom: 8px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  box-shadow: var(--shadow-xs);
-}
-
-.doc-item-left {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-
-.doc-type-icon {
-  width: 34px;
-  height: 38px;
-  border-radius: 8px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 10px;
-  font-weight: 700;
-  flex-shrink: 0;
-}
-
-.doc-type-pdf {
-  background-color: var(--danger-bg);
-  color: var(--danger);
-  border: 1px solid #FECACA;
-}
-
-.doc-type-txt {
-  background-color: var(--primary-soft);
-  color: var(--primary);
-  border: 1px solid #BFDBFE;
-}
-
-.doc-type-md {
-  background-color: var(--teal-bg);
-  color: var(--teal);
-  border: 1px solid #99F6E4;
-}
-
-.doc-item-info {
-  min-width: 0;
-}
-
-.doc-item-name {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 175px;
-}
-
-.doc-item-meta {
-  font-size: 13px;
-  color: var(--text-secondary);
-  margin-top: 2px;
-}
-
-.doc-status-ok {
-  width: 24px;
-  height: 24px;
-  border-radius: 999px;
-  background-color: var(--success-bg);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.doc-status-err {
-  width: 24px;
-  height: 24px;
-  border-radius: 999px;
-  background-color: var(--danger-bg);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.doc-empty-box {
-  background-color: var(--card-bg);
-  border: 1px dashed var(--border-input);
-  border-radius: var(--radius-card);
-  padding: 24px 16px;
-  text-align: center;
-  color: var(--text-secondary);
-  font-size: 13px;
-  line-height: 1.55;
+  background-color: transparent !important;
+  border: none !important;
+  border-top: 1px solid var(--border-light) !important;
+  border-radius: 0 !important;
   margin-top: 8px;
 }
 
-/* ------------------------------------------------------------------------- */
-/* Primary & Secondary Buttons in Main Area                                  */
-/* ------------------------------------------------------------------------- */
-.stMain .stButton > button[kind="primary"],
-.stMain .stButton > button[data-testid="stBaseButton-primary"],
-.stMain [data-testid="stPopover"] > button[kind="primary"],
-.stMain [data-testid="stPopover"] > button[data-testid="stBaseButton-primary"] {
-  background-color: var(--primary) !important;
-  border: 1px solid var(--primary) !important;
-  color: #FFFFFF !important;
-  border-radius: var(--radius-md) !important;
-  min-height: 40px !important;
-  padding: 0 20px !important;
+section[data-testid="stSidebar"] [data-testid="stExpander"] summary {
+  padding: 8px 6px !important;
   font-size: 14px !important;
-  font-weight: 600 !important;
-}
-
-.stMain .stButton > button[kind="primary"]:hover,
-.stMain .stButton > button[data-testid="stBaseButton-primary"]:hover,
-.stMain [data-testid="stPopover"] > button[kind="primary"]:hover,
-.stMain [data-testid="stPopover"] > button[data-testid="stBaseButton-primary"]:hover {
-  background-color: var(--primary-hover) !important;
-  border-color: var(--primary-hover) !important;
-}
-
-.stMain .stButton > button[kind="secondary"],
-.stMain .stButton > button[data-testid="stBaseButton-secondary"],
-.stMain .stDownloadButton > button,
-.stMain [data-testid="stPopover"] > button {
-  background-color: var(--card-bg) !important;
-  border: 1px solid var(--border-main) !important;
-  color: var(--text-primary) !important;
-  border-radius: var(--radius-sm) !important;
-  font-size: 13px !important;
   font-weight: 500 !important;
+  color: var(--text-primary) !important;
 }
 
-.stMain .stButton > button[kind="secondary"]:hover,
-.stMain .stButton > button[data-testid="stBaseButton-secondary"]:hover,
-.stMain .stDownloadButton > button:hover,
-.stMain [data-testid="stPopover"] > button:hover {
-  background-color: var(--header-bg) !important;
-  border-color: var(--border-input) !important;
+/* Compact doc row inside sidebar */
+.sb-doc-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.sb-doc-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.sb-doc-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
 }
 
 /* ------------------------------------------------------------------------- */
-/* Conversation Interface & Chat Input Composer                              */
+/* Empty Chat Screen ("How can I help you today?")                           */
+/* ------------------------------------------------------------------------- */
+.empty-hero {
+  padding-top: 20vh;
+  padding-bottom: 24px;
+  text-align: center;
+}
+
+.empty-hero h1 {
+  font-size: 30px !important;
+  font-weight: 600 !important;
+  line-height: 1.25 !important;
+  letter-spacing: -0.02em !important;
+  color: var(--text-primary) !important;
+  margin: 0 !important;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Chat Messages — Pure ChatGPT Light Mode (No cards, no avatars)            */
 /* ------------------------------------------------------------------------- */
 .stMain div[data-testid="stChatMessage"] {
-  background-color: var(--card-bg);
-  border: 1px solid var(--border-main);
-  border-radius: var(--radius-card);
-  padding: 16px 20px;
-  margin-bottom: 12px;
-  box-shadow: var(--shadow-xs);
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+  padding: 0 !important;
+  margin: 0 0 24px 0 !important;
+  gap: 0 !important;
 }
 
+/* Remove Streamlit default avatars completely */
+.stMain div[data-testid="stChatMessageAvatarUser"],
+.stMain div[data-testid="stChatMessageAvatarAssistant"],
+.stMain div[data-testid="stChatMessage"] > div:first-child:has([data-testid*="Avatar"]) {
+  display: none !important;
+}
+
+/* User Message: Right-aligned #F4F4F4 pill bubble, max-width 75%, 22px radius */
 .stMain div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
-  background-color: #EEF2FF;
-  border-color: #DBEAFE;
+  display: flex !important;
+  justify-content: flex-end !important;
+  width: 100% !important;
+}
+
+.stMain div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) > div[data-testid="stChatMessageContent"],
+.stMain div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stChatMessageContent"] {
+  flex: 0 1 auto !important;
+  width: fit-content !important;
+  max-width: 75% !important;
+  margin-left: auto !important;
+  margin-right: 0 !important;
+  background-color: var(--bg-user-bubble) !important;
+  border-radius: 22px !important;
+  padding: 12px 20px !important;
+  color: var(--text-primary) !important;
+}
+
+.stMain div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stChatMessageContent"] > div,
+.stMain div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stMarkdown"],
+.stMain div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stMarkdown"] > div,
+.stMain div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stMarkdownContainer"] {
+  width: auto !important;
+  margin-bottom: 0 !important;
+}
+
+.stMain div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stChatMessageContent"] p {
+  margin: 0 !important;
+  font-size: 16px !important;
+  font-weight: 400 !important;
+  line-height: 1.65 !important;
+  color: var(--text-primary) !important;
+}
+
+/* AI Assistant Message: Left-aligned directly on #FFFFFF, full 768px width */
+.stMain div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAssistant"]) [data-testid="stChatMessageContent"] {
+  width: 100% !important;
+  max-width: 100% !important;
+  background: transparent !important;
+  padding: 4px 0 !important;
+  color: var(--text-primary) !important;
 }
 
 .stMain div[data-testid="stChatMessage"] p,
-.stMain div[data-testid="stChatMessage"] li {
-  color: var(--text-primary);
-  font-size: 15px;
-  line-height: 1.6;
+.stMain div[data-testid="stChatMessage"] li,
+.stMain div[data-testid="stChatMessage"] td,
+.stMain div[data-testid="stChatMessage"] th {
+  color: var(--text-primary) !important;
+  font-size: 16px !important;
+  font-weight: 400 !important;
+  line-height: 1.65 !important;
+}
+
+.stMain div[data-testid="stChatMessage"] h1,
+.stMain div[data-testid="stChatMessage"] h2,
+.stMain div[data-testid="stChatMessage"] h3,
+.stMain div[data-testid="stChatMessage"] h4,
+.stMain div[data-testid="stChatMessage"] strong {
+  font-weight: 600 !important;
+  color: var(--text-primary) !important;
+}
+
+.stMain div[data-testid="stChatMessage"] table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 12px 0;
+}
+
+.stMain div[data-testid="stChatMessage"] th,
+.stMain div[data-testid="stChatMessage"] td {
+  border: 1px solid var(--border-light);
+  padding: 8px 12px;
+  text-align: left;
+}
+
+.stMain div[data-testid="stChatMessage"] th {
+  background-color: var(--bg-sidebar);
+  font-weight: 600;
+}
+
+.stMain div[data-testid="stChatMessage"] pre {
+  background-color: #F7F7F8 !important;
+  border: 1px solid var(--border-light) !important;
+  border-radius: 10px !important;
 }
 
 .stMain div[data-testid="stChatMessage"] code {
-  background-color: #F1F5F9;
-  color: var(--primary);
-  border: 1px solid var(--border-main);
-  border-radius: 6px;
-  padding: 2px 6px;
-  font-size: 0.88em;
+  background-color: var(--bg-user-bubble);
+  color: var(--text-primary);
+  border-radius: 5px;
+  padding: 2px 5px;
+  font-size: 0.9em;
 }
 
-/* Composer: #FFFFFF, #CBD5E1 border, 16px radius, 60px min-height, 32px mx, 24px mb */
-.stMain div[data-testid="stChatInput"] {
-  background-color: var(--card-bg) !important;
-  border: 1px solid var(--border-input) !important;
-  border-radius: var(--radius-lg) !important;
-  min-height: 60px !important;
-  padding: 8px 12px !important;
-  margin: 8px 16px 16px 16px !important;
-  box-shadow: var(--shadow-composer) !important;
+/* ------------------------------------------------------------------------- */
+/* Minimalist Response Action Icons (17px, #737373, #ECECEC hover, 8px gap)  */
+/* ------------------------------------------------------------------------- */
+.stMain div[class*="st-key-msg_actions_"] {
+  display: flex !important;
+  flex-direction: row !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  gap: 8px !important;
+  margin-top: 6px !important;
 }
 
-.stMain div[data-testid="stChatInput"]:focus-within {
-  border-color: var(--primary) !important;
+.stMain div[class*="st-key-msg_actions_"] [data-testid="stElementContainer"] {
+  width: auto !important;
+  flex: 0 0 auto !important;
+  display: flex !important;
+  align-items: center !important;
 }
 
-.stMain div[data-testid="stChatInput"] textarea {
+.stMain div[class*="st-key-msg_actions_"] iframe,
+.stMain div[class*="st-key-msg_actions_"] [data-testid="stIFrame"] {
+  display: block !important;
+  width: 30px !important;
+  min-width: 30px !important;
+  max-width: 30px !important;
+  height: 30px !important;
+  border: none !important;
+}
+
+.stMain div[class*="st-key-msg_actions_"] button {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  width: 30px !important;
+  min-width: 30px !important;
+  height: 30px !important;
+  min-height: 30px !important;
+  padding: 0 !important;
+  border-radius: 8px !important;
+  color: var(--icon-muted) !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  transition: background-color 150ms ease, color 150ms ease !important;
+}
+
+.stMain div[class*="st-key-msg_actions_"] button span[data-testid="stIconMaterial"] {
+  font-size: 17px !important;
+  color: var(--icon-muted) !important;
+}
+
+.stMain div[class*="st-key-msg_actions_"] button:hover {
+  background-color: var(--bg-hover) !important;
+}
+
+.stMain div[class*="st-key-msg_actions_"] button:hover span[data-testid="stIconMaterial"] {
   color: var(--text-primary) !important;
-  font-size: 14px !important;
 }
 
-.stMain div[data-testid="stChatInput"] textarea::placeholder {
+.stMain div[class*="st-key-msg_actions_"] button[kind="primary"] span[data-testid="stIconMaterial"],
+.stMain div[class*="st-key-msg_actions_"] button[data-testid="stBaseButton-primary"] span[data-testid="stIconMaterial"] {
+  color: var(--text-primary) !important;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Floating ChatGPT Input Composer (768px max-width, 28px radius, #000 send) */
+/* ------------------------------------------------------------------------- */
+div[data-testid="stBottom"],
+div[data-testid="stBottom"] > div {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0) 0%, #FFFFFF 28%) !important;
+}
+
+div[data-testid="stBottom"] [data-testid="stChatInput"],
+.stMain div[data-testid="stChatInput"] {
+  max-width: var(--chat-max-w) !important;
+  width: 100% !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  background-color: var(--bg-main) !important;
+  border: 1px solid var(--border-light) !important;
+  border-radius: 28px !important;
+  padding: 6px 10px 6px 14px !important;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.06) !important;
+}
+
+div[data-testid="stChatInput"] > div,
+div[data-testid="stChatInput"] [data-baseweb="textarea"],
+div[data-testid="stChatInput"] [data-baseweb="base-input"] {
+  background-color: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+
+div[data-testid="stChatInput"]:focus-within {
+  border-color: #D4D4D4 !important;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08) !important;
+}
+
+div[data-testid="stChatInput"] textarea {
+  color: var(--text-primary) !important;
+  font-size: 16px !important;
+  line-height: 1.5 !important;
+}
+
+div[data-testid="stChatInput"] textarea::placeholder {
   color: var(--text-secondary) !important;
 }
 
-.stMain div[data-testid="stChatInput"] button[data-testid="stChatInputSubmitButton"] {
-  background-color: var(--primary) !important;
+div[data-testid="stChatInput"] button[data-testid="stChatInputSubmitButton"] {
+  background-color: var(--send-bg) !important;
   color: #FFFFFF !important;
-  border-radius: 10px !important;
-  width: 40px !important;
-  height: 40px !important;
+  border-radius: 999px !important;
+  width: 34px !important;
+  height: 34px !important;
+  min-width: 34px !important;
 }
 
-.stMain div[data-testid="stChatInput"] button[data-testid="stChatInputSubmitButton"]:hover {
-  background-color: var(--primary-hover) !important;
+div[data-testid="stChatInput"] button[data-testid="stChatInputSubmitButton"]:disabled {
+  background-color: #000000 !important;
+  opacity: 0.25 !important;
+  color: #FFFFFF !important;
 }
 
-/* Source Citation Cards (light theme) */
+/* Sources expander & citations */
+.stMain [data-testid="stExpander"] {
+  background-color: var(--bg-sidebar) !important;
+  border: 1px solid var(--border-light) !important;
+  border-radius: 12px !important;
+  margin-top: 8px;
+}
+
+.stMain [data-testid="stExpander"] summary {
+  font-size: 13.5px !important;
+  font-weight: 500 !important;
+  color: var(--text-secondary) !important;
+}
+
 .src-card {
-  padding: 12px 14px;
-  margin: 8px 0;
-  border-radius: var(--radius-sm);
-  background-color: var(--workspace-bg);
-  border: 1px solid var(--border-main);
-  border-left: 3px solid var(--primary);
+  padding: 10px 12px;
+  margin: 6px 0;
+  border-radius: 8px;
+  background-color: var(--bg-main);
+  border: 1px solid var(--border-light);
 }
 
 .src-head {
@@ -883,233 +606,720 @@ div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-pillsActive"] 
   color: var(--text-primary);
 }
 
+.src-head a {
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-decoration-color: var(--border-light);
+}
+
 .src-score {
   font-size: 12px;
-  font-weight: 600;
-  color: var(--primary);
-  background-color: var(--primary-soft);
-  padding: 2px 8px;
-  border-radius: 999px;
+  font-weight: 500;
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-}
-
-.src-bar {
-  height: 4px;
-  border-radius: 4px;
-  background-color: var(--border-main);
-  margin: 8px 0;
-  overflow: hidden;
-}
-
-.src-bar > i {
-  display: block;
-  height: 100%;
-  background-color: var(--primary);
-  border-radius: 4px;
 }
 
 .src-text {
   font-size: 13px;
   color: var(--text-secondary);
   line-height: 1.55;
+  margin-top: 4px;
 }
 
-.subpage-wrap {
-  padding: 24px 32px;
+/* Image Download Button */
+.stMain div[data-testid="stDownloadButton"] > button {
+  background-color: var(--bg-main) !important;
+  border: 1px solid var(--border-light) !important;
+  border-radius: 10px !important;
+  color: var(--text-primary) !important;
+  font-size: 13.5px !important;
+  font-weight: 500 !important;
+  min-height: 36px !important;
 }
 
-/* ------------------------------------------------------------------------- */
-/* Responsive Breakpoints (Tablet & Mobile)                                  */
-/* ------------------------------------------------------------------------- */
-@media (max-width: 1180px) {
-  .doc-panel-heading {
-    font-size: 17px !important;
-  }
-  div[data-testid="stHorizontalBlock"]:has(.doc-panel-anchor) > div[data-testid="stColumn"]:nth-child(2) {
-    padding: 16px 14px !important;
-  }
-  .stMain [data-testid="stPopover"] > button[kind="primary"],
-  .stMain [data-testid="stPopover"] > button[data-testid="stBaseButton-primary"] {
-    padding: 0 10px !important;
-    font-size: 13px !important;
-  }
-}
-
-@media (max-width: 1024px) {
-  div[data-testid="stHorizontalBlock"]:has(.doc-panel-anchor) > div[data-testid="stColumn"]:nth-child(1) {
-    padding: 16px 20px !important;
-  }
-  .feature-cards-row {
-    gap: 12px;
-  }
+.stMain div[data-testid="stDownloadButton"] > button:hover {
+  background-color: var(--bg-hover) !important;
 }
 
 @media (max-width: 768px) {
-  .st-key-app_header_bar {
-    padding: 12px 16px 12px 52px !important;
+  .stMainBlockContainer,
+  .block-container {
+    padding-left: 12px !important;
+    padding-right: 12px !important;
   }
-  .header-title {
-    font-size: 18px !important;
+  .empty-hero {
+    padding-top: 14vh;
   }
-  .feature-cards-row {
-    grid-template-columns: 1fr;
-    max-width: 360px;
+  .empty-hero h1 {
+    font-size: 24px !important;
   }
-  .welcome-stage {
-    min-height: auto;
-    padding: 16px 8px 24px 8px;
-  }
-  .welcome-heading {
-    font-size: 26px;
-  }
-  div[data-testid="stHorizontalBlock"]:has(.doc-panel-anchor) > div[data-testid="stColumn"]:nth-child(2) {
-    border-left: none;
-    border-top: 1px solid var(--border-main);
-    min-height: auto;
-  }
-  .stMain div[data-testid="stChatInput"] {
-    margin: 8px 0 12px 0 !important;
+  .stMain div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stChatMessageContent"] {
+    max-width: 88% !important;
   }
 }
 </style>
 """
 
-# --------------------------------------------------------------------------- #
-# Custom SVG Icons & Illustrations (strictly matching reference image)
-# --------------------------------------------------------------------------- #
-SVG_ATLAS_LOGO = """
-<svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <path d="M16 4L27 26H21.4L16 14.8L10.6 26H5L16 4Z" fill="#60A5FA"/>
-  <path d="M16 4L27 26H21.4L16 14.8V4Z" fill="#2563EB"/>
-  <path d="M11.6 21.5H20.4L18.8 18.2H13.2L11.6 21.5Z" fill="#93C5FD"/>
-</svg>
-"""
-
-SVG_SIDEBAR_DOC = """
-<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-  <polyline points="14 2 14 8 20 8"/>
-  <line x1="16" y1="13" x2="8" y2="13"/>
-  <line x1="16" y1="17" x2="8" y2="17"/>
-</svg>
-"""
-
-SVG_KEY_ICON = """
-<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#94A3B8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <circle cx="7.5" cy="15.5" r="5.5"/>
-  <path d="m21 2-9.6 9.6"/>
-  <path d="m15.5 7.5 3 3L22 7l-3-3"/>
-</svg>
-"""
-
-SVG_LAYERS_SIDEBAR = """
-<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#94A3B8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <polygon points="12 2 2 7 12 12 22 7 12 2"/>
-  <polyline points="2 17 12 22 22 17"/>
-  <polyline points="2 12 12 17 22 12"/>
-</svg>
-"""
-
-SVG_SLIDERS_ICON = """
-<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#94A3B8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <line x1="4" y1="21" x2="4" y2="14"/>
-  <line x1="4" y1="10" x2="4" y2="3"/>
-  <line x1="12" y1="21" x2="12" y2="12"/>
-  <line x1="12" y1="8" x2="12" y2="3"/>
-  <line x1="20" y1="21" x2="20" y2="16"/>
-  <line x1="20" y1="12" x2="20" y2="3"/>
-  <line x1="1" y1="14" x2="7" y2="14"/>
-  <line x1="9" y1="8" x2="15" y2="8"/>
-  <line x1="17" y1="16" x2="23" y2="16"/>
-</svg>
-"""
-
-SVG_WELCOME_ILLUSTRATION = """
-<svg width="156" height="132" viewBox="0 0 156 132" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <rect x="26" y="24" width="106" height="84" rx="18" fill="#E0E7FF" fill-opacity="0.72"/>
-  <rect x="20" y="34" width="96" height="72" rx="16" transform="rotate(-6 20 34)" fill="#DBEAFE" fill-opacity="0.85"/>
-  <g transform="rotate(-5 78 66)">
-    <path d="M44 20C44 15.5817 47.5817 12 52 12H88L110 34V104C110 108.418 106.418 112 102 112H52C47.5817 112 44 108.418 44 104V20Z" fill="#FFFFFF" stroke="#2563EB" stroke-width="2.5"/>
-    <path d="M88 12V28C88 31.3137 90.6863 34 94 34H110" fill="#DBEAFE"/>
-    <path d="M88 12V28C88 31.3137 90.6863 34 94 34H110" stroke="#2563EB" stroke-width="2.5" stroke-linejoin="round"/>
-    <rect x="57" y="47" width="32" height="5.5" rx="2.75" fill="#93C5FD"/>
-    <rect x="57" y="61" width="40" height="5.5" rx="2.75" fill="#60A5FA"/>
-    <rect x="57" y="75" width="26" height="5.5" rx="2.75" fill="#93C5FD"/>
-  </g>
-</svg>
-"""
-
-SVG_UPLOAD_CARD = """
-<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#1D4ED8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-  <polyline points="17 8 12 3 7 8"/>
-  <line x1="12" y1="3" x2="12" y2="15"/>
-</svg>
-"""
-
-SVG_CHAT_CARD = """
-<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#7C3AED" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
-</svg>
-"""
-
-SVG_LAYERS_CARD = """
-<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#0D9488" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <polygon points="12 2 2 7 12 12 22 7 12 2"/>
-  <polyline points="2 17 12 22 22 17"/>
-  <polyline points="2 12 12 17 22 12"/>
-</svg>
-"""
-
-SVG_DOC_HEADER = """
-<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#0F172A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-  <polyline points="14 2 14 8 20 8"/>
-  <line x1="16" y1="13" x2="8" y2="13"/>
-  <line x1="16" y1="17" x2="8" y2="17"/>
-</svg>
-"""
-
-SVG_CHECK_GREEN = """
-<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#16A34A" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <polyline points="20 6 9 17 4 12"/>
-</svg>
-"""
-
-SVG_ALERT_RED = """
-<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#EF4444" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <circle cx="12" cy="12" r="10"/>
-  <line x1="12" y1="8" x2="12" y2="12"/>
-  <line x1="12" y1="16" x2="12.01" y2="16"/>
-</svg>
-"""
-
-SVG_WAVES_WELCOME = """
-<svg class="welcome-waves" viewBox="0 0 1200 180" preserveAspectRatio="none" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <path d="M0 95C240 155 440 35 720 90C960 137 1100 72 1200 95V180H0V95Z" fill="#DBEAFE" fill-opacity="0.42"/>
-  <path d="M0 128C280 72 520 158 840 112C1020 86 1130 118 1200 128V180H0V128Z" fill="#EDE9FE" fill-opacity="0.38"/>
-</svg>
-"""
-
-SVG_WAVE_SIDEBAR = """
-<svg class="sidebar-brand-wave" viewBox="0 0 260 44" preserveAspectRatio="none" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <path d="M0 24C65 6 135 42 260 16V44H0V24Z" fill="#2563EB" fill-opacity="0.24"/>
-</svg>
-"""
-
 
 # --------------------------------------------------------------------------- #
-# RAG core (preserved)
+# RAG core + Link, Web Search & Direct Image Engine
 # --------------------------------------------------------------------------- #
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+)
+URL_RE = re.compile(r"https?://[^\s<>\"'{}\[\]\\^`]+")
+
+
 @dataclass
 class Chunk:
     source: str
     page: int | None
     text: str
+    url: str | None = None
+
+
+def extract_urls(text: str) -> list[str]:
+    """Extract unique http(s) URLs from user input."""
+    seen: set[str] = set()
+    urls: list[str] = []
+    for raw in URL_RE.findall(text or ""):
+        cleaned = raw.rstrip(".,;:!?)\"'")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            urls.append(cleaned)
+    return urls
+
+
+def is_safe_public_url(url: str) -> bool:
+    """Block non-HTTP(S) schemes and private/loopback/link-local hosts (SSRF guard)."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return False
+    for info in infos:
+        addr = info[4][0].split("%")[0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return False
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return False
+    return True
+
+
+def _headers_for(url: str) -> dict[str, str]:
+    host = (urlparse(url).hostname or "").lower()
+    if host.endswith(("wikipedia.org", "wikimedia.org", "openverse.org")):
+        return {"User-Agent": "AtlasRAGBot/1.0 (https://github.com/spdpragadeesh2-creator/day-5)", "Accept-Language": "en-US,en;q=0.9"}
+    return {"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
+
+
+def safe_get(url: str, timeout: int = 10, max_bytes: int = 4_000_000, params: dict | None = None):
+    """Fetch a public URL while validating every redirect target."""
+    current = url
+    for _ in range(5):
+        if not is_safe_public_url(current):
+            raise ValueError(f"Blocked unsafe URL: {current}")
+        resp = requests.get(
+            current,
+            params=params,
+            headers=_headers_for(current),
+            timeout=timeout,
+            allow_redirects=False,
+            stream=True,
+        )
+        params = None
+        if resp.status_code in (301, 302, 303, 307, 308):
+            loc = resp.headers.get("Location")
+            resp.close()
+            if not loc:
+                raise ValueError("Redirect without Location header")
+            current = urljoin(current, loc)
+            continue
+        resp.raise_for_status()
+        buf = bytearray()
+        for chunk in resp.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                break
+        resp.close()
+        return current, resp.headers.get("Content-Type", "").lower(), bytes(buf)
+    raise ValueError("Too many redirects")
+
+
+def _extract_html_content(raw: bytes, base_url: str) -> tuple[str, str, list[tuple[str, str]]]:
+    """Return (title, readable_text, [(img_url, alt), ...]) from HTML."""
+    soup = BeautifulSoup(raw, "lxml")
+    title = (soup.title.string.strip() if soup.title and soup.title.string else "") or urlparse(base_url).netloc
+
+    images: list[tuple[str, str]] = []
+    seen_imgs: set[str] = set()
+    for meta_attr in (("property", "og:image"), ("name", "twitter:image")):
+        tag = soup.find("meta", attrs={meta_attr[0]: meta_attr[1]})
+        if tag and tag.get("content"):
+            abs_u = urljoin(base_url, tag["content"].strip())
+            if abs_u.startswith(("http://", "https://")) and abs_u not in seen_imgs:
+                seen_imgs.add(abs_u)
+                images.append((abs_u, title))
+
+    for img in soup.find_all("img"):
+        src = (img.get("src") or img.get("data-src") or img.get("data-lazy-src") or "").strip()
+        if not src or src.startswith("data:") or src.lower().endswith(".svg"):
+            continue
+        abs_u = urljoin(base_url, src)
+        if abs_u.startswith(("http://", "https://")) and abs_u not in seen_imgs:
+            seen_imgs.add(abs_u)
+            alt = (img.get("alt") or title or "Image").strip()
+            images.append((abs_u, alt[:80]))
+        if len(images) >= 16:
+            break
+
+    for noise in soup(["script", "style", "noscript", "svg", "iframe", "template"]):
+        noise.decompose()
+
+    main_el = soup.find("main") or soup.find("article") or soup.body or soup
+    parts: list[str] = []
+    desc_tag = soup.find("meta", attrs={"name": "description"}) or soup.find("meta", attrs={"property": "og:description"})
+    if desc_tag and desc_tag.get("content"):
+        parts.append(desc_tag["content"].strip())
+
+    for el in main_el.find_all(["h1", "h2", "h3", "p", "li", "td", "th", "pre"]):
+        txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+        if len(txt) >= 15:
+            parts.append(txt)
+
+    if len(" ".join(parts)) < 200:
+        fallback = re.sub(r"\s+", " ", main_el.get_text(" ", strip=True)).strip()
+        if fallback:
+            parts = [fallback]
+
+    seen_lines: set[str] = set()
+    deduped = []
+    for line in parts:
+        if line not in seen_lines:
+            seen_lines.add(line)
+            deduped.append(line)
+    return title[:120], "\n".join(deduped), images
+
+
+def fetch_url_page(url: str, chunk_size: int, overlap: int) -> dict:
+    """Fetch a webpage or remote PDF and split its content into searchable chunks."""
+    try:
+        final_url, ctype, raw = safe_get(url, timeout=10, max_bytes=4_000_000)
+        chunks: list[Chunk] = []
+        images: list[tuple[str, str]] = []
+        title = urlparse(final_url).netloc
+
+        if "application/pdf" in ctype or final_url.lower().split("?")[0].endswith(".pdf"):
+            reader = PdfReader(io.BytesIO(raw))
+            title = final_url.rsplit("/", 1)[-1].split("?")[0] or title
+            for i, p in enumerate(reader.pages):
+                txt = p.extract_text() or ""
+                for piece in split_words(txt, chunk_size, overlap):
+                    chunks.append(Chunk(title, i + 1, piece, url=final_url))
+        elif "text/html" in ctype or "application/xhtml" in ctype or not ctype:
+            title, text, images = _extract_html_content(raw, final_url)
+            for piece in split_words(text, chunk_size, overlap):
+                chunks.append(Chunk(title, None, piece, url=final_url))
+        else:
+            text = raw.decode("utf-8", errors="ignore")
+            for piece in split_words(text, chunk_size, overlap):
+                chunks.append(Chunk(title, None, piece, url=final_url))
+
+        return {"url": final_url, "title": title, "chunks": chunks, "images": images, "error": None}
+    except Exception as exc:
+        return {"url": url, "title": url, "chunks": [], "images": [], "error": str(exc)}
+
+
+def retrieve_from_chunks(
+    chunks: list[Chunk], query: str, k: int, min_score: float, ensure_top: int = 0
+) -> list[tuple[Chunk, float]]:
+    """Rank arbitrary chunks with TF-IDF cosine similarity, keeping optional fallback chunks."""
+    if not chunks:
+        return []
+    try:
+        vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", sublinear_tf=True, min_df=1)
+        matrix = vec.fit_transform([c.text for c in chunks])
+        q = vec.transform([query])
+        sims = cosine_similarity(q, matrix).ravel()
+        order = np.argsort(sims)[::-1][:k]
+        hits = [(chunks[i], float(sims[i])) for i in order if sims[i] >= min_score]
+    except Exception:
+        hits = []
+    if not hits and ensure_top > 0:
+        hits = [(c, 0.25) for c in chunks[:ensure_top]]
+    return hits
+
+
+def _bing_search_rss(query: str, max_items: int = 5) -> list[dict]:
+    """Query Bing Search RSS for live web pages and snippets."""
+    try:
+        _, _, raw = safe_get("https://www.bing.com/search", timeout=8, params={"q": query, "format": "rss"})
+        root = ET.fromstring(raw)
+        out = []
+        for item in root.findall(".//item"):
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            desc = (item.findtext("description") or "").strip()
+            pub = (item.findtext("pubDate") or "").strip()
+            if title and link.startswith(("http://", "https://")):
+                out.append({"title": title, "url": link, "snippet": desc, "date": pub})
+            if len(out) >= max_items:
+                break
+        return out
+    except Exception:
+        return []
+
+
+def _google_news_rss(query: str, max_items: int = 5) -> list[dict]:
+    """Query Google News RSS for fresh news and current affairs."""
+    try:
+        _, _, raw = safe_get(
+            "https://news.google.com/rss/search",
+            timeout=8,
+            params={"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"},
+        )
+        root = ET.fromstring(raw)
+        out = []
+        for item in root.findall(".//item"):
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            pub = (item.findtext("pubDate") or "").strip()
+            raw_desc = item.findtext("description") or ""
+            desc = re.sub(r"<[^>]+>", " ", raw_desc).strip()
+            if title and link.startswith(("http://", "https://")):
+                out.append({"title": title, "url": link, "snippet": desc, "date": pub})
+            if len(out) >= max_items:
+                break
+        return out
+    except Exception:
+        return []
+
+
+def _wikipedia_search(query: str, max_items: int = 2) -> list[dict]:
+    """Fallback encyclopedic lookup via Wikipedia API."""
+    try:
+        _, _, raw = safe_get(
+            "https://en.wikipedia.org/w/api.php",
+            timeout=8,
+            params={
+                "action": "query",
+                "list": "search",
+                "srsearch": query,
+                "srlimit": max_items,
+                "format": "json",
+            },
+        )
+        items = json.loads(raw.decode("utf-8", errors="ignore")).get("query", {}).get("search", [])
+        out = []
+        for it in items:
+            title = it.get("title", "")
+            snippet = re.sub(r"<[^>]+>", "", it.get("snippet", ""))
+            url = f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}"
+            out.append({"title": f"{title} — Wikipedia", "url": url, "snippet": snippet, "date": ""})
+        return out
+    except Exception:
+        return []
+
+
+def collect_web_knowledge(
+    query: str, is_news: bool, chunk_size: int, overlap: int, top_k: int, min_score: float
+) -> list[tuple[Chunk, float]]:
+    """Search online, crawl top result pages, and return ranked web passage hits."""
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_bing = pool.submit(_bing_search_rss, query, 5)
+        f_news = pool.submit(_google_news_rss, query, 5) if is_news else None
+        results = f_bing.result()
+        news_results = f_news.result() if f_news else []
+
+    combined = news_results + results if is_news else results + news_results
+    if not combined:
+        combined = _wikipedia_search(query, 2)
+
+    if not combined:
+        return []
+
+    snippet_chunks: list[Chunk] = []
+    crawl_urls: list[str] = []
+    seen_urls: set[str] = set()
+    for item in combined:
+        u = item["url"]
+        if u not in seen_urls:
+            seen_urls.add(u)
+            if "news.google.com/rss/articles" not in u and len(crawl_urls) < 3:
+                crawl_urls.append(u)
+        body = f"{item['title']}. {item['snippet']}".strip()
+        if item.get("date"):
+            body = f"[{item['date']}] {body}"
+        if body:
+            snippet_chunks.append(Chunk(item["title"], None, body, url=u))
+
+    crawled_chunks: list[Chunk] = []
+    if crawl_urls:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            pages = list(pool.map(lambda u: fetch_url_page(u, chunk_size, overlap), crawl_urls))
+        for page in pages:
+            if page["chunks"]:
+                crawled_chunks.extend(page["chunks"][:6])
+
+    ranked_crawled = retrieve_from_chunks(crawled_chunks, query, max(top_k, 4), min_score, ensure_top=3)
+    merged = ranked_crawled + [(c, 0.45) for c in snippet_chunks[:4]]
+    return merged[: max(top_k + 2, 6)]
+
+
+def _bing_image_candidates(query: str, limit: int = 12) -> list[tuple[str, str]]:
+    try:
+        _, _, raw = safe_get("https://www.bing.com/images/search", timeout=8, params={"q": query})
+        text = raw.decode("utf-8", errors="ignore")
+        urls = re.findall(r'murl&quot;:&quot;(https?://[^&]+?)&quot;', text)
+        if not urls:
+            urls = re.findall(r'"murl":"(https?://[^"]+?)"', text)
+        return [(html.unescape(u), query) for u in urls[:limit]]
+    except Exception:
+        return []
+
+
+def _openverse_candidates(query: str, limit: int = 8) -> list[tuple[str, str]]:
+    try:
+        _, _, raw = safe_get(
+            "https://api.openverse.org/v1/images/",
+            timeout=8,
+            params={"q": query, "page_size": limit},
+        )
+        items = json.loads(raw.decode("utf-8", errors="ignore")).get("results", [])
+        return [(it["url"], it.get("title") or query) for it in items if it.get("url")]
+    except Exception:
+        return []
+
+
+def _wikimedia_candidates(query: str, limit: int = 6) -> list[tuple[str, str]]:
+    try:
+        _, _, raw = safe_get(
+            "https://commons.wikimedia.org/w/api.php",
+            timeout=8,
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": query,
+                "gsrnamespace": 6,
+                "gsrlimit": limit,
+                "prop": "imageinfo",
+                "iiprop": "url|mime|size",
+                "format": "json",
+            },
+        )
+        pages = json.loads(raw.decode("utf-8", errors="ignore")).get("query", {}).get("pages", {})
+        out = []
+        for p in pages.values():
+            info = (p.get("imageinfo") or [{}])[0]
+            mime = info.get("mime", "")
+            u = info.get("url", "")
+            if u and mime.startswith("image/") and "svg" not in mime:
+                out.append((u, p.get("title", "").replace("File:", "") or query))
+        return out
+    except Exception:
+        return []
+
+
+def _download_valid_image(candidate: tuple[str, str], idx: int, base_slug: str) -> dict | None:
+    url, title = candidate
+    try:
+        max_bytes = 8_000_000
+        final_url, ctype, raw = safe_get(url, timeout=6, max_bytes=max_bytes)
+        if not raw or len(raw) >= max_bytes:
+            return None
+        if not ctype.startswith("image/") and not final_url.lower().split("?")[0].endswith(
+            (".jpg", ".jpeg", ".png", ".webp", ".gif")
+        ):
+            return None
+        with Image.open(io.BytesIO(raw)) as im:
+            im.load()  # Force full decode so truncated/corrupted image streams are rejected here
+            w, h = im.size
+            if w < 120 or h < 120:
+                return None
+            fmt = (im.format or "PNG").upper()
+            fmt_map = {
+                "JPEG": ("image/jpeg", "jpg"),
+                "JPG": ("image/jpeg", "jpg"),
+                "PNG": ("image/png", "png"),
+                "WEBP": ("image/webp", "webp"),
+                "GIF": ("image/gif", "gif"),
+            }
+            if fmt in fmt_map:
+                mime, ext = fmt_map[fmt]
+                out_bytes = raw
+            else:
+                buf = io.BytesIO()
+                im.convert("RGB").save(buf, format="PNG")
+                out_bytes = buf.getvalue()
+                mime, ext = "image/png", "png"
+        return {
+            "bytes": out_bytes,
+            "mime": mime,
+            "filename": f"{base_slug}_{idx}.{ext}",
+            "title": (title or "Image")[:80],
+            "source_url": final_url,
+            "width": w,
+            "height": h,
+        }
+    except Exception:
+        return None
+
+
+def _web_page_image_candidates(query: str, limit: int = 12) -> list[tuple[str, str]]:
+    """Search web links for a query and extract direct <img> / og:image URLs from those pages."""
+    web_results = _bing_search_rss(query, max_items=3)
+    if not web_results:
+        return []
+    urls = [item["url"] for item in web_results[:3]]
+    candidates: list[tuple[str, str]] = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pages = list(pool.map(lambda u: fetch_url_page(u, 200, 20), urls))
+    for page in pages:
+        for img_url, alt in page.get("images", []):
+            candidates.append((img_url, alt or page.get("title") or query))
+            if len(candidates) >= limit:
+                return candidates
+    return candidates
+
+
+def collect_direct_images(
+    image_query: str, count: int = 4, attached_images: list[tuple[str, str]] | None = None
+) -> list[dict]:
+    """Search across image feeds and website links, download, validate, and return direct images."""
+    count = max(1, min(int(count or 4), 6))
+    candidates: list[tuple[str, str]] = list(attached_images or [])
+
+    if image_query:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_bing = pool.submit(_bing_image_candidates, image_query, 12)
+            f_ov = pool.submit(_openverse_candidates, image_query, 6)
+            f_wm = pool.submit(_wikimedia_candidates, image_query, 5)
+            f_web = pool.submit(_web_page_image_candidates, image_query, 10)
+            candidates.extend(f_bing.result())
+            candidates.extend(f_ov.result())
+            candidates.extend(f_wm.result())
+            candidates.extend(f_web.result())
+
+    deduped: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for u, t in candidates:
+        if u not in seen:
+            seen.add(u)
+            deduped.append((u, t))
+
+    slug = re.sub(r"[^a-z0-9]+", "_", (image_query or "atlas_image").lower()).strip("_")[:32] or "atlas_image"
+    verified: list[dict] = []
+    batch = deduped[: max(count * 4, 16)]
+    if not batch:
+        return []
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda pair: _download_valid_image(pair[1], pair[0] + 1, slug), enumerate(batch)))
+    for item in results:
+        if item is not None:
+            item["filename"] = f"{slug}_{len(verified) + 1}.{item['filename'].rsplit('.', 1)[-1]}"
+            verified.append(item)
+            if len(verified) >= count:
+                break
+    return verified
+
+
+def is_image_name(name: str) -> bool:
+    return "." in name and name.lower().rsplit(".", 1)[-1] in IMAGE_EXTS
+
+
+def prepare_vision_data_url(raw: bytes, max_dim: int = 1600) -> tuple[str, bytes]:
+    """Validate an uploaded image with Pillow, normalize orientation/size, and encode a data URI."""
+    img = Image.open(io.BytesIO(raw))
+    img.load()
+    if getattr(img, "is_animated", False):
+        img.seek(0)
+    img = ImageOps.exif_transpose(img)
+    if max(img.size) > max_dim:
+        img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+    has_alpha = img.mode in ("RGBA", "LA") or ("transparency" in img.info)
+    if has_alpha:
+        rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+        buf = io.BytesIO()
+        rgba.save(buf, format="PNG", optimize=True)
+        out_bytes = buf.getvalue()
+        mime = "image/png"
+        if len(out_bytes) > 2_800_000:
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+            buf = io.BytesIO()
+            bg.save(buf, format="JPEG", quality=85, optimize=True)
+            out_bytes = buf.getvalue()
+            mime = "image/jpeg"
+    else:
+        rgb = img if img.mode == "RGB" else img.convert("RGB")
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=88, optimize=True)
+        out_bytes = buf.getvalue()
+        if len(out_bytes) > 2_800_000:
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=72, optimize=True)
+            out_bytes = buf.getvalue()
+        mime = "image/jpeg"
+
+    b64 = base64.b64encode(out_bytes).decode("ascii")
+    return f"data:{mime};base64,{b64}", out_bytes
+
+
+def is_vision_model(model_id: str) -> bool:
+    low = (model_id or "").lower()
+    return any(tok in low for tok in ("vision", "llama-4", "llama4", "scout", "maverick"))
+
+
+def pick_vision_model(client: Groq, selected_model: str, available_models: list[str] | None = None) -> str:
+    """Return selected_model if vision-capable, otherwise pick an active Groq Vision model."""
+    if is_vision_model(selected_model):
+        return selected_model
+    pool = list(available_models or [])
+    if not pool:
+        try:
+            pool = [
+                m.id
+                for m in client.models.list().data
+                if getattr(m, "active", True) and not any(k in m.id.lower() for k in EXCLUDED_MODEL_KEYS)
+            ]
+        except Exception:
+            pool = []
+    for cand in VISION_MODEL_CANDIDATES:
+        if cand in pool:
+            return cand
+    for mid in pool:
+        if is_vision_model(mid):
+            return mid
+    return VISION_MODEL_CANDIDATES[0]
+
+
+def plan_query(
+    client: Groq,
+    model: str,
+    question: str,
+    history: list[dict],
+    has_docs: bool,
+    urls: list[str],
+    has_web_history: bool,
+    has_uploaded_images: bool = False,
+) -> dict:
+    """Use the LLM to understand natural intent (web search, attached links, image reading, image fetching)."""
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    recent_ctx = "\n".join(f"{m['role']}: {m['content'][:220]}" for m in history[-4:])
+    planner_system = (
+        "You are a query router for Atlas. Atlas can:\n"
+        "1. Read attached URLs directly.\n"
+        "2. Search live websites and news when need_web_search=true.\n"
+        "3. Automatically search websites, download real image files, and display them directly in the chat UI "
+        "with Download buttons whenever want_images=true.\n"
+        "4. Read, understand, and extract/transcribe text from images uploaded or attached by the user when use_uploaded_images=true.\n\n"
+        "Rules:\n"
+        "- Set use_uploaded_images=true when user-uploaded/attached images are available and the user asks about, "
+        "refers to, translates, summarizes, or wants text extracted/read from an uploaded/attached image, photo, screenshot, or diagram.\n"
+        "- NEVER set want_images=true when the user is asking to read, describe, answer from, or extract text from their own uploaded/attached image.\n"
+        "- Set want_images=true for requests asking Atlas to find/show/fetch pictures, photos, wallpapers, drawings, "
+        "or logos from online websites.\n"
+        "- If the user ONLY wants web images (e.g. 'give me the panda image', 'show me lions', 'bmw m4 pic'), "
+        "set want_images=true and need_web_search=false.\n"
+        "- If the user asks for BOTH factual/news info AND web images, set both need_web_search=true and want_images=true.\n"
+        "- Output ONLY valid JSON.\n\n"
+        "Examples:\n"
+        'Query: "show me pictures of golden retrievers" -> '
+        '{"need_web_search": false, "search_query": "", "is_news": false, "want_images": true, "image_query": "golden retriever", "image_count": 4, "use_web_history": false, "use_uploaded_images": false}\n'
+        'Query: "extract the text from this image" (with uploaded image available) -> '
+        '{"need_web_search": false, "search_query": "", "is_news": false, "want_images": false, "image_query": "", "image_count": 4, "use_web_history": false, "use_uploaded_images": true}\n'
+        'Query: "give me 2 photos of Mount Fuji and tell me its height" -> '
+        '{"need_web_search": true, "search_query": "Mount Fuji height", "is_news": false, "want_images": true, "image_query": "Mount Fuji", "image_count": 2, "use_web_history": false, "use_uploaded_images": false}\n'
+        'Query: "what is the latest news on AI?" -> '
+        '{"need_web_search": true, "search_query": "latest AI news", "is_news": true, "want_images": false, "image_query": "", "image_count": 4, "use_web_history": false, "use_uploaded_images": false}'
+    )
+    planner_prompt = (
+        f"Current date/time: {now_str}\n"
+        f"Local text documents uploaded: {has_docs}\n"
+        f"User-uploaded/attached images available: {has_uploaded_images}\n"
+        f"URLs in current message: {urls}\n"
+        f"Previously visited URLs in session: {has_web_history}\n"
+        f"Recent conversation:\n{recent_ctx or '(none)'}\n\n"
+        f"User query: {question}\n\n"
+        "Return JSON with keys: need_web_search, search_query, is_news, want_images, image_query, image_count, use_web_history, use_uploaded_images."
+    )
+    fallback = {
+        "need_web_search": (not has_docs and not has_uploaded_images and not urls and not has_web_history),
+        "search_query": URL_RE.sub("", question).strip() or question,
+        "is_news": False,
+        "want_images": False,
+        "image_query": "",
+        "image_count": 4,
+        "use_web_history": has_web_history and not urls,
+        "use_uploaded_images": has_uploaded_images and not urls,
+    }
+    msgs = [
+        {"role": "system", "content": planner_system},
+        {"role": "user", "content": planner_prompt},
+    ]
+    raw = ""
+    for use_json_mode in (True, False):
+        try:
+            kwargs = {"model": model, "messages": msgs, "temperature": 0.0, "max_tokens": 260}
+            if use_json_mode:
+                kwargs["response_format"] = {"type": "json_object"}
+            resp = client.chat.completions.create(**kwargs)
+            raw = (resp.choices[0].message.content or "").strip()
+            break
+        except Exception:
+            if not use_json_mode:
+                return fallback
+    try:
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if not match:
+            return fallback
+        parsed = json.loads(match.group(0))
+        want_img = bool(parsed.get("want_images", False))
+        img_q = str(parsed.get("image_query") or "").strip()
+        if want_img and not img_q and not urls:
+            img_q = URL_RE.sub("", question).strip() or question
+        return {
+            "need_web_search": bool(parsed.get("need_web_search", fallback["need_web_search"])),
+            "search_query": str(parsed.get("search_query") or fallback["search_query"]).strip(),
+            "is_news": bool(parsed.get("is_news", False)),
+            "want_images": want_img,
+            "image_query": img_q,
+            "image_count": max(1, min(int(parsed.get("image_count") or 4), 6)),
+            "use_web_history": bool(parsed.get("use_web_history", fallback["use_web_history"])),
+            "use_uploaded_images": bool(parsed.get("use_uploaded_images", fallback["use_uploaded_images"]))
+            if has_uploaded_images
+            else False,
+        }
+    except Exception:
+        return fallback
 
 
 def read_file(name: str, data: bytes) -> list[tuple[int | None, str]]:
     """Return a list of (page_number_or_None, text)."""
+    if is_image_name(name):
+        return []
     ext = name.lower().rsplit(".", 1)[-1]
     if ext == "pdf":
         reader = PdfReader(io.BytesIO(data))
@@ -1138,6 +1348,14 @@ def build_index(signature: str, files: tuple, size: int, overlap: int):
     chunks: list[Chunk] = []
     doc_stats: dict[str, dict] = {}
     for name, data in files:
+        if is_image_name(name):
+            doc_stats[name] = {
+                "pages": None,
+                "chunks": 0,
+                "status": "image",
+                "error": None,
+            }
+            continue
         try:
             pages = read_file(name, data)
             page_count = len(pages) if name.lower().endswith(".pdf") else None
@@ -1175,27 +1393,78 @@ def retrieve(index, query: str, k: int, min_score: float):
     return [(index["chunks"][i], float(sims[i])) for i in order if sims[i] >= min_score]
 
 
-def build_messages(question, hits, history, strict, has_docs):
-    if has_docs:
-        context = "\n\n".join(
-            f"[{n}] ({c.source}{f', page {c.page}' if c.page else ''})\n{c.text}"
-            for n, (c, _) in enumerate(hits, 1)
-        ) or "No relevant passages were found."
-        rule = (
-            "Answer only from the numbered context passages. If the context does not contain the answer, "
-            "say that the documents do not cover it."
-            if strict
-            else "Prefer the numbered context passages. If you add general knowledge, say so clearly."
-        )
+def build_messages(
+    question,
+    hits,
+    history,
+    strict,
+    has_docs,
+    has_web_context=False,
+    image_count=0,
+    vision_images: list[dict] | None = None,
+):
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z (%A)")
+    context_blocks = "\n\n".join(
+        f"[{n}] ({c.source}{f', page {c.page}' if c.page else ''}{f' | {c.url}' if c.url else ''})\n{c.text}"
+        for n, (c, _) in enumerate(hits, 1)
+    )
+
+    if hits:
+        if has_docs and not has_web_context:
+            rule = (
+                "Answer only from the numbered context passages. If the context does not contain the answer, "
+                "say that the documents do not cover it."
+                if strict
+                else "Prefer the numbered context passages. If you add general knowledge, say so clearly."
+            )
+        else:
+            rule = (
+                "Use the numbered context passages (from uploaded documents, attached links, and live web pages) "
+                "to answer thoroughly and accurately. Perform whatever task the user asked on the collected content."
+            )
         system = (
-            "You are a precise document assistant. "
+            f"You are Atlas, an intelligent document and web research assistant. Current local date/time: {now_str}.\n"
             + rule
-            + " Cite supporting passages inline as [1], [2]. Be concise and well structured.\n\nContext:\n"
-            + context
+            + " Cite supporting passages inline as [1], [2]. Be clear, structured, and helpful.\n\nContext:\n"
+            + context_blocks
+        )
+    elif vision_images:
+        system = (
+            f"You are Atlas, a multimodal document, image, and research assistant. Current local date/time: {now_str}. "
+            "Answer directly and accurately based on the visual contents and text in the user's attached image(s)."
         )
     else:
-        system = "You are a helpful, concise assistant. No documents are loaded, so answer from general knowledge."
-    return [{"role": "system", "content": system}, *history, {"role": "user", "content": question}]
+        system = (
+            f"You are Atlas, a helpful, concise assistant. Current local date/time: {now_str}. "
+            "No document or web passages matched, so answer helpfully from general knowledge."
+        )
+
+    if vision_images:
+        img_names = ", ".join(img.get("name", "image") for img in vision_images)
+        system += (
+            f"\n\nIMAGE READER & TEXT EXTRACTION: You can directly see {len(vision_images)} image(s) attached by the user "
+            f"({img_names}). Read every visual detail carefully to answer the user's request. "
+            "If the user asks to extract, transcribe, read, copy, or OCR text from the image(s), output ALL visible text "
+            "accurately and verbatim (preserving structure, headings, tables, numbers, and line breaks cleanly); "
+            "if no text is present in the image(s), say so clearly."
+        )
+
+    if image_count > 0:
+        system += (
+            f"\n\nCRITICAL UI RULE: {image_count} real downloadable image(s) have ALREADY been extracted from websites "
+            "and are displayed directly below your message with Download buttons. NEVER output URLs, links, markdown "
+            "links [text](url), or say that you cannot show images. Just briefly describe what is shown."
+        )
+
+    if vision_images:
+        user_content: str | list[dict] = [
+            {"type": "text", "text": question},
+            *({"type": "image_url", "image_url": {"url": img["data_url"]}} for img in vision_images),
+        ]
+    else:
+        user_content = question
+
+    return [{"role": "system", "content": system}, *history, {"role": "user", "content": user_content}]
 
 
 # --------------------------------------------------------------------------- #
@@ -1237,9 +1506,10 @@ def init_state():
     defaults = {
         "messages": [],
         "docs": [],
-        "active_nav": "Chat",
-        "show_docs_panel": True,
-        "doc_filter": "All",
+        "web_pages": {},
+        "chat_sessions": [],
+        "active_session_id": None,
+        "feedback": {},
         "uploader_nonce": 0,
         "api_key_override": "",
         "top_k": 4,
@@ -1249,14 +1519,50 @@ def init_state():
         "chunk_overlap": 40,
         "memory_turns": 10,
         "pending_prompt": None,
+        "pending_images": [],
+        "session_images": [],
         "regenerate_idx": None,
     }
     for key, val in defaults.items():
         st.session_state.setdefault(key, val)
 
 
+def save_current_session():
+    """Archive the active conversation into chat_sessions if it has messages."""
+    msgs = st.session_state.messages
+    if not msgs:
+        return
+    title = next((m["content"].strip().splitlines()[0][:42] for m in msgs if m["role"] == "user"), "New chat")
+    sid = st.session_state.active_session_id or hashlib.sha256(
+        f"{title}-{len(msgs)}-{datetime.now().timestamp()}".encode()
+    ).hexdigest()[:10]
+    st.session_state.active_session_id = sid
+    entry = {
+        "id": sid,
+        "title": title or "New chat",
+        "messages": list(msgs),
+        "web_pages": dict(st.session_state.web_pages),
+        "session_images": list(st.session_state.session_images),
+    }
+    sessions = [s for s in st.session_state.chat_sessions if s["id"] != sid]
+    sessions.insert(0, entry)
+    st.session_state.chat_sessions = sessions[:25]
+
+
+def start_new_chat():
+    save_current_session()
+    st.session_state.messages = []
+    st.session_state.web_pages = {}
+    st.session_state.session_images = []
+    st.session_state.feedback = {}
+    st.session_state.active_session_id = None
+    st.session_state.pending_prompt = None
+    st.session_state.pending_images = []
+    st.session_state.regenerate_idx = None
+
+
 def ingest_uploaded_files(uploaded_files) -> int:
-    """Merge newly uploaded files into session_state.docs without duplicates."""
+    """Merge newly uploaded documents or images into session_state.docs without duplicates."""
     if not uploaded_files:
         return 0
     existing = {(d["name"], d["hash"]) for d in st.session_state.docs}
@@ -1267,19 +1573,107 @@ def ingest_uploaded_files(uploaded_files) -> int:
         if (f.name, digest) in existing:
             continue
         ext = f.name.lower().rsplit(".", 1)[-1] if "." in f.name else "txt"
-        st.session_state.docs.append(
-            {
-                "id": f"{f.name}-{digest[:10]}",
-                "name": f.name,
-                "ext": ext,
-                "data": data,
-                "size_kb": max(1, round(len(data) / 1024)),
-                "hash": digest,
-            }
-        )
+        data_url = None
+        if is_image_name(f.name):
+            try:
+                data_url, data = prepare_vision_data_url(data)
+            except Exception as exc:
+                st.warning(f"Could not read image '{f.name}': {exc}")
+                continue
+        entry = {
+            "id": f"{f.name}-{digest[:10]}",
+            "name": f.name,
+            "ext": ext,
+            "data": data,
+            "size_kb": max(1, round(len(data) / 1024)),
+            "hash": digest,
+        }
+        if data_url:
+            entry["data_url"] = data_url
+        st.session_state.docs.append(entry)
         existing.add((f.name, digest))
         added += 1
     return added
+
+
+def split_and_ingest_chat_files(uploaded_files) -> tuple[int, list[dict]]:
+    """Send text docs to sidebar Docs and return validated image dicts for chat-attached images."""
+    if not uploaded_files:
+        return 0, []
+    doc_files = [f for f in uploaded_files if not is_image_name(f.name)]
+    img_files = [f for f in uploaded_files if is_image_name(f.name)]
+    added_docs = ingest_uploaded_files(doc_files) if doc_files else 0
+    chat_images: list[dict] = []
+    for f in img_files:
+        raw = f.getvalue()
+        digest = hashlib.sha256(raw).hexdigest()
+        try:
+            data_url, clean_bytes = prepare_vision_data_url(raw)
+        except Exception as exc:
+            st.warning(f"Could not read image '{f.name}': {exc}")
+            continue
+        chat_images.append(
+            {
+                "name": f.name,
+                "hash": digest,
+                "bytes": clean_bytes,
+                "data_url": data_url,
+            }
+        )
+    return added_docs, chat_images
+
+
+def collect_session_images() -> list[dict]:
+    """Gather unique validated images from the current chat session and sidebar uploads."""
+    collected: list[dict] = []
+    seen: set[str] = set()
+    for img in st.session_state.get("session_images", []):
+        key = img.get("hash") or img.get("name", "")
+        if key not in seen and img.get("data_url"):
+            seen.add(key)
+            collected.append(img)
+    for doc in st.session_state.get("docs", []):
+        if not is_image_name(doc["name"]):
+            continue
+        key = doc.get("hash") or doc.get("name", "")
+        if key in seen:
+            continue
+        data_url = doc.get("data_url")
+        img_bytes = doc["data"]
+        if not data_url:
+            try:
+                data_url, img_bytes = prepare_vision_data_url(doc["data"])
+            except Exception:
+                continue
+        seen.add(key)
+        collected.append({"name": doc["name"], "hash": key, "bytes": img_bytes, "data_url": data_url})
+    return collected
+
+
+def remember_session_images(images: list[dict]):
+    """Keep recently attached chat images in session state for follow-up questions."""
+    if not images:
+        return
+    existing = {img.get("hash") or img.get("name") for img in st.session_state.session_images}
+    for img in images:
+        key = img.get("hash") or img.get("name")
+        if key not in existing:
+            st.session_state.session_images.append(img)
+            existing.add(key)
+    st.session_state.session_images = st.session_state.session_images[-6:]
+
+
+def render_user_images(images: list[dict]):
+    """Display compact thumbnails for images attached by the user in chat."""
+    if not images:
+        return
+    cols_per_row = min(len(images), 3)
+    for start in range(0, len(images), cols_per_row):
+        row = images[start : start + cols_per_row]
+        cols = st.columns(len(row))
+        for offset, img in enumerate(row):
+            with cols[offset]:
+                st.image(img["bytes"], caption=img.get("name"), width=240)
 
 
 def remove_doc(doc_id: str):
@@ -1290,15 +1684,98 @@ def render_sources(hits):
     top = max((s for _, s in hits), default=1.0) or 1.0
     blocks = []
     for n, (chunk, score) in enumerate(hits, 1):
-        label = html.escape(chunk.source) + (f", p. {chunk.page}" if chunk.page else "")
+        title_esc = html.escape(chunk.source)
+        page_str = f", p. {chunk.page}" if chunk.page else ""
+        if chunk.url and is_safe_public_url(chunk.url):
+            domain = html.escape(urlparse(chunk.url).netloc or chunk.url)
+            url_esc = html.escape(chunk.url, quote=True)
+            label = f'<a href="{url_esc}" target="_blank" rel="noopener noreferrer">{title_esc}</a> ({domain}){page_str}'
+        else:
+            label = f"{title_esc}{page_str}"
         preview = html.escape(chunk.text[:420]) + ("..." if len(chunk.text) > 420 else "")
         blocks.append(
             f'<div class="src-card"><div class="src-head"><span>[{n}] {label}</span>'
             f'<span class="src-score">{score:.2f}</span></div>'
-            f'<div class="src-bar"><i style="width:{max(score / top, 0.04) * 100:.0f}%"></i></div>'
             f'<div class="src-text">{preview}</div></div>'
         )
     st.markdown("".join(blocks), unsafe_allow_html=True)
+
+
+def render_copy_icon(text: str, uid: str):
+    """Render a minimalist 17px Lucide Copy button that writes to clipboard and shows a checkmark."""
+    safe_json = json.dumps(text).replace("</", "<\\/")
+    snippet = f"""
+    <!DOCTYPE html><html><head><style>
+    html,body{{margin:0;padding:0;background:transparent;overflow:hidden;}}
+    button{{
+      width:30px;height:30px;border:none;border-radius:8px;background:transparent;
+      color:#737373;cursor:pointer;display:flex;align-items:center;justify-content:center;
+      padding:0;transition:background-color 150ms ease,color 150ms ease;
+    }}
+    button:hover{{background:#ECECEC;color:#0D0D0D;}}
+    </style></head><body>
+    <button id="btn_{uid}" title="Copy" aria-label="Copy response">
+      <svg id="ico_{uid}" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+      </svg>
+    </button>
+    <script>
+    const txt = {safe_json};
+    const btn = document.getElementById("btn_{uid}");
+    const ico = document.getElementById("ico_{uid}");
+    const copySvg = ico.innerHTML;
+    const checkSvg = '<polyline points="20 6 9 17 4 12"></polyline>';
+    btn.addEventListener("click", async () => {{
+      try {{
+        await navigator.clipboard.writeText(txt);
+      }} catch (e) {{
+        const ta = document.createElement("textarea");
+        ta.value = txt;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }}
+      ico.innerHTML = checkSvg;
+      btn.style.color = "#0D0D0D";
+      btn.title = "Copied!";
+      setTimeout(() => {{
+        ico.innerHTML = copySvg;
+        btn.style.color = "#737373";
+        btn.title = "Copy";
+      }}, 1800);
+    }});
+    </script></body></html>
+    """
+    st.iframe(snippet, width=32, height=30)
+
+
+def render_images_grid(images: list[dict], key_prefix: str):
+    """Render fetched website images directly with local download buttons."""
+    if not images:
+        return
+    cols_per_row = min(len(images), 2)
+    for start in range(0, len(images), cols_per_row):
+        row = images[start : start + cols_per_row]
+        cols = st.columns(len(row))
+        for offset, img in enumerate(row):
+            idx = start + offset
+            with cols[offset]:
+                try:
+                    st.image(img["bytes"], caption=img.get("title"), width="stretch")
+                except Exception:
+                    st.warning(f"Could not render image: {img.get('filename', 'image')}")
+                    continue
+                st.download_button(
+                    "Download",
+                    data=img["bytes"],
+                    file_name=img["filename"],
+                    mime=img["mime"],
+                    icon=":material/download:",
+                    key=f"{key_prefix}_img_{idx}",
+                    width="stretch",
+                )
 
 
 def export_markdown(messages) -> str:
@@ -1306,242 +1783,368 @@ def export_markdown(messages) -> str:
     for m in messages:
         lines.append(f"**{'You' if m['role'] == 'user' else 'Assistant'}**\n\n{m['content']}\n")
         for n, (c, s) in enumerate(m.get("sources", []), 1):
-            lines.append(f"- Source {n}: {c.source}" + (f", page {c.page}" if c.page else "") + f" (score {s:.2f})")
+            url_note = f" — {c.url}" if getattr(c, "url", None) else ""
+            lines.append(f"- Source {n}: {c.source}" + (f", page {c.page}" if c.page else "") + f" (score {s:.2f}){url_note}")
+        if m.get("user_images"):
+            lines.append(f"- User attached image(s): {', '.join(i.get('name', 'image') for i in m['user_images'])}")
+        if m.get("images"):
+            lines.append(f"- Images attached: {len(m['images'])} downloadable image(s)")
         lines.append("")
     return "\n".join(lines)
 
 
-def generate_reply(question: str, api_key: str, model_id: str, temperature: float, index, has_docs: bool):
-    """Run retrieval and stream a response for a user prompt."""
-    hits = retrieve(index, question, st.session_state.top_k, st.session_state.min_score) if has_docs else []
+def generate_reply(
+    question: str,
+    api_key: str,
+    model_id: str,
+    temperature: float,
+    index,
+    has_docs: bool,
+    attached_user_images: list[dict] | None = None,
+    available_models: list[str] | None = None,
+):
+    """Run RAG, image reader/OCR, attached-link extraction, online search, and image fetching."""
+    client = Groq(api_key=api_key)
     recent = deque(
         ({"role": m["role"], "content": m["content"]} for m in st.session_state.messages),
         maxlen=st.session_state.memory_turns,
     )
-    messages = build_messages(question, hits, list(recent), st.session_state.strict, has_docs=has_docs)
+    history_list = list(recent)
+    urls = extract_urls(question)
+    has_web_history = bool(st.session_state.web_pages)
+    session_imgs = collect_session_images()
+    has_uploaded_images = bool(attached_user_images or session_imgs)
 
     with st.chat_message("assistant"):
         try:
-            client = Groq(api_key=api_key)
-            with st.spinner("Generating response..."):
-                answer = st.write_stream(stream_answer(client, model_id, messages, temperature))
+            plan = plan_query(
+                client,
+                model_id,
+                question,
+                history_list,
+                has_docs,
+                urls,
+                has_web_history,
+                has_uploaded_images=has_uploaded_images,
+            )
+            vision_images: list[dict] = []
+            if attached_user_images:
+                plan["use_uploaded_images"] = True
+                plan["want_images"] = False
+                vision_images = list(attached_user_images)[:4]
+            elif session_imgs and (
+                plan.get("use_uploaded_images")
+                or (not has_docs and not plan.get("need_web_search") and not plan.get("want_images") and not urls)
+            ):
+                vision_images = session_imgs[-4:]
+
+            hits: list[tuple[Chunk, float]] = []
+            attached_images: list[tuple[str, str]] = []
+            link_errors: list[str] = []
+            has_web_context = False
+
+            # 1. Process links attached directly in the user query
+            if urls:
+                with st.spinner("Reading attached link(s)..."):
+                    with ThreadPoolExecutor(max_workers=min(len(urls), 4)) as pool:
+                        pages = list(
+                            pool.map(
+                                lambda u: fetch_url_page(
+                                    u,
+                                    st.session_state.chunk_size,
+                                    min(st.session_state.chunk_overlap, st.session_state.chunk_size - 10),
+                                ),
+                                urls,
+                            )
+                        )
+                    link_chunks: list[Chunk] = []
+                    for page in pages:
+                        if page["error"]:
+                            link_errors.append(f"{page['url']}: {page['error']}")
+                        else:
+                            st.session_state.web_pages[page["url"]] = page
+                            link_chunks.extend(page["chunks"])
+                            attached_images.extend(page["images"])
+                    clean_q = URL_RE.sub("", question).strip() or "summary overview key information"
+                    hits.extend(
+                        retrieve_from_chunks(
+                            link_chunks,
+                            clean_q,
+                            max(st.session_state.top_k, 5),
+                            0.0,
+                            ensure_top=5,
+                        )
+                    )
+                    has_web_context = True
+
+            # 2. Check session-cached attached links if this is a follow-up question
+            elif plan.get("use_web_history") and st.session_state.web_pages:
+                cached_chunks: list[Chunk] = []
+                for page in list(st.session_state.web_pages.values())[-3:]:
+                    cached_chunks.extend(page["chunks"])
+                    attached_images.extend(page.get("images", []))
+                hits.extend(
+                    retrieve_from_chunks(
+                        cached_chunks,
+                        question,
+                        max(st.session_state.top_k, 4),
+                        st.session_state.min_score,
+                        ensure_top=3,
+                    )
+                )
+                has_web_context = True
+
+            # 3. Local uploaded document RAG
+            if has_docs and not (plan.get("want_images") and not plan.get("need_web_search") and not urls):
+                doc_hits = retrieve(index, question, st.session_state.top_k, st.session_state.min_score)
+                hits.extend(doc_hits)
+
+            # 4. Live online search & website collection for current affairs, news, time, general web queries
+            if plan.get("need_web_search"):
+                search_q = plan.get("search_query") or question
+                with st.spinner("Searching the web..."):
+                    web_hits = collect_web_knowledge(
+                        search_q,
+                        plan.get("is_news", False),
+                        st.session_state.chunk_size,
+                        min(st.session_state.chunk_overlap, st.session_state.chunk_size - 10),
+                        st.session_state.top_k,
+                        0.0,
+                    )
+                if web_hits:
+                    hits.extend(web_hits)
+                    has_web_context = True
+
+            # 5. Direct downloadable images when user asks for images
+            images: list[dict] = []
+            if plan.get("want_images"):
+                img_q = plan.get("image_query") or ("" if urls else question)
+                with st.spinner("Searching websites and downloading images..."):
+                    images = collect_direct_images(
+                        img_q,
+                        count=plan.get("image_count", 4),
+                        attached_images=attached_images if (urls or plan.get("use_web_history")) else None,
+                    )
+
+            for err in link_errors:
+                st.warning(f"Could not read link ({err})")
+
+            if images and not plan.get("need_web_search") and not urls:
+                img_label = (plan.get("image_query") or question).strip()
+                answer = (
+                    f'Here are {len(images)} image(s) for "{img_label}". '
+                    "Use the **Download** button beneath any image to save it to your device."
+                )
+                st.markdown(answer)
+            elif plan.get("want_images") and not images and not plan.get("need_web_search") and not urls:
+                answer = "I searched online websites for that image request, but could not download valid image files right now. Please try rephrasing your query."
+                st.markdown(answer)
+            else:
+                messages = build_messages(
+                    question,
+                    hits,
+                    history_list,
+                    st.session_state.strict,
+                    has_docs=has_docs,
+                    has_web_context=has_web_context,
+                    image_count=len(images),
+                    vision_images=vision_images,
+                )
+                active_model = (
+                    pick_vision_model(client, model_id, available_models)
+                    if vision_images
+                    else model_id
+                )
+
+                with st.spinner("Generating response..."):
+                    answer = st.write_stream(stream_answer(client, active_model, messages, temperature))
+                if images and isinstance(answer, str):
+                    lower_ans = answer.lower()
+                    if any(
+                        phrase in lower_ans
+                        for phrase in ("unable to display images", "cannot display images", "text-based assistant")
+                    ):
+                        img_label = (plan.get("image_query") or question).strip()
+                        answer = (
+                            f'Here are {len(images)} image(s) for "{img_label}". '
+                            "Use the **Download** button beneath any image to save it to your device."
+                        )
+                    else:
+                        answer = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", answer)
+                        answer = URL_RE.sub("", answer).strip()
         except Exception as exc:
             st.error(f"The request failed: {exc}. Check your API key, model choice and rate limits, then try again.")
             st.stop()
+
+        if images:
+            render_images_grid(images, f"live_{len(st.session_state.messages)}")
+
         if hits:
             with st.expander(f"Sources ({len(hits)})"):
                 render_sources(hits)
-        elif has_docs:
+        elif has_docs and not has_web_context and not images and not vision_images:
             st.caption("No passages met the relevance threshold. Lower minimum relevance in Settings to widen retrieval.")
-    return answer, hits
+    return answer, hits, images
 
 
-def render_document_panel(index, build_error: str | None, compact: bool = True):
-    """Render the right-side (or full-page) Document Management Panel."""
-    docs = st.session_state.docs
+# --------------------------------------------------------------------------- #
+# App — ChatGPT Light Mode Interface
+# --------------------------------------------------------------------------- #
+init_state()
+st.markdown(CSS, unsafe_allow_html=True)
+env_api_key = get_api_key()
+
+with st.sidebar:
+    st.markdown('<div class="sb-brand">Atlas</div>', unsafe_allow_html=True)
+
+    if st.button("New chat", key="sb_new_chat", icon=":material/edit_square:", width="stretch"):
+        start_new_chat()
+        st.rerun()
+
+    chat_search = st.text_input(
+        "Search chats",
+        placeholder="Search chats",
+        icon=":material/search:",
+        label_visibility="collapsed",
+        key="sb_search_chats",
+    )
+
+    st.markdown('<div class="sb-divider"></div>', unsafe_allow_html=True)
+    st.markdown('<div class="sb-section-label">Uploaded Documents</div>', unsafe_allow_html=True)
+
+    with st.popover("Upload files", icon=":material/add:", width="stretch"):
+        picked = st.file_uploader(
+            "Upload PDF, TXT, Markdown, or Image",
+            type=ALL_UPLOAD_EXTS,
+            accept_multiple_files=True,
+            key=f"sb_uploader_{st.session_state.uploader_nonce}",
+            label_visibility="collapsed",
+        )
+        if picked:
+            added = ingest_uploaded_files(picked)
+            if added:
+                st.session_state.uploader_nonce += 1
+                st.rerun()
+
+    # Build index early so sidebar document list shows accurate status/pages
+    index, build_error = None, None
+    if st.session_state.docs:
+        files = tuple((d["name"], d["data"]) for d in st.session_state.docs)
+        overlap = min(st.session_state.chunk_overlap, st.session_state.chunk_size - 10)
+        sig = hashlib.sha256(
+            b"".join(d for _, d in files) + str((st.session_state.chunk_size, overlap)).encode()
+        ).hexdigest()
+        try:
+            with st.spinner("Indexing documents..."):
+                index = build_index(sig, files, st.session_state.chunk_size, overlap)
+            has_text_docs = any(not is_image_name(d["name"]) for d in st.session_state.docs)
+            if index and not index.get("chunks") and has_text_docs:
+                build_error = "No readable text was found. Scanned PDFs require OCR."
+        except Exception as exc:
+            build_error = f"Could not process files: {exc}"
+
+    has_docs = bool(index and index.get("chunks"))
     doc_stats = index.get("doc_stats", {}) if index else {}
 
-    if compact:
-        st.markdown('<span class="doc-panel-anchor"></span>', unsafe_allow_html=True)
-
-    head_left, head_right = st.columns([1.05, 1.1], vertical_alignment="center")
-    with head_left:
-        st.markdown(
-            f'<div class="doc-panel-title-row">{SVG_DOC_HEADER}'
-            f'<div class="doc-panel-heading">Documents</div></div>',
-            unsafe_allow_html=True,
-        )
-    with head_right:
-        with st.popover("Add", icon=":material/add:", type="primary", width="stretch"):
-            st.caption("Upload PDF, TXT, or Markdown files")
-            picked = st.file_uploader(
-                "Upload documents",
-                type=["pdf", "txt", "md"],
-                accept_multiple_files=True,
-                key=f"panel_uploader_{st.session_state.uploader_nonce}",
-                label_visibility="collapsed",
-            )
-            if picked:
-                added = ingest_uploaded_files(picked)
-                if added:
-                    st.session_state.uploader_nonce += 1
+    if not st.session_state.docs:
+        st.markdown('<div class="sb-muted">No files uploaded</div>', unsafe_allow_html=True)
+    else:
+        for doc in st.session_state.docs:
+            info = doc_stats.get(doc["name"], {})
+            pages = info.get("pages")
+            chunks = info.get("chunks", 0)
+            if info.get("status") == "image" or is_image_name(doc["name"]):
+                meta = "Image"
+            else:
+                meta = f"{pages}p" if pages is not None else f"{chunks} chunks"
+            c_doc, c_rm = st.columns([5, 1], vertical_alignment="center")
+            with c_doc:
+                st.markdown(
+                    f'<div class="sb-doc-row">'
+                    f'<span class="sb-doc-name" title="{html.escape(doc["name"])}">{html.escape(doc["name"])}</span>'
+                    f'<span class="sb-doc-meta">· {html.escape(meta)}</span>'
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+            with c_rm:
+                if st.button("", key=f"rm_{doc['id']}", icon=":material/close:", help="Remove file"):
+                    remove_doc(doc["id"])
                     st.rerun()
-
-    counts = {
-        "All": len(docs),
-        "PDF": sum(1 for d in docs if d["ext"] == "pdf"),
-        "TXT": sum(1 for d in docs if d["ext"] == "txt"),
-        "MD": sum(1 for d in docs if d["ext"] == "md"),
-    }
-    filter_options = ["All", "PDF", "TXT", "MD"]
-    selected_filter = st.pills(
-        "Filter documents",
-        options=filter_options,
-        default=st.session_state.doc_filter if st.session_state.doc_filter in filter_options else "All",
-        format_func=lambda opt: f"{opt} ({counts[opt]})",
-        label_visibility="collapsed",
-        key="doc_filter_pills",
-    )
-    if selected_filter:
-        st.session_state.doc_filter = selected_filter
 
     if build_error:
         st.error(build_error)
 
-    active_filter = st.session_state.doc_filter
-    visible_docs = docs if active_filter == "All" else [d for d in docs if d["ext"] == active_filter.lower()]
+    st.markdown('<div class="sb-divider"></div>', unsafe_allow_html=True)
+    st.markdown('<div class="sb-section-label">Conversation History</div>', unsafe_allow_html=True)
 
-    if not docs:
-        st.markdown(
-            '<div class="doc-empty-box">No documents uploaded yet.<br>'
-            "Click <strong>+ Add</strong> above or attach files in the message bar to upload PDF, TXT, or MD files.</div>",
-            unsafe_allow_html=True,
+    q_filter = (chat_search or "").strip().lower()
+    if st.session_state.messages:
+        cur_title = next(
+            (m["content"].strip().splitlines()[0][:36] for m in st.session_state.messages if m["role"] == "user"),
+            "Current chat",
         )
-        return
-
-    if not visible_docs:
-        st.markdown(
-            f'<div class="doc-empty-box">No {html.escape(active_filter)} files uploaded.</div>',
-            unsafe_allow_html=True,
-        )
-        return
-
-    for doc in visible_docs:
-        info = doc_stats.get(doc["name"], {})
-        status = info.get("status", "indexed" if index else "pending")
-        pages = info.get("pages")
-        chunks = info.get("chunks", 0)
-        ext_upper = doc["ext"].upper()
-        badge_cls = "doc-type-pdf" if doc["ext"] == "pdf" else ("doc-type-md" if doc["ext"] == "md" else "doc-type-txt")
-
-        if status == "indexed":
-            if pages is not None:
-                meta = f"{pages} {'page' if pages == 1 else 'pages'} · Indexed"
-            else:
-                meta = f"{chunks} {'passage' if chunks == 1 else 'passages'} · Indexed"
-            status_badge = f'<span class="doc-status-ok" title="Indexed">{SVG_CHECK_GREEN}</span>'
-        elif status == "empty":
-            meta = "No extractable text"
-            status_badge = f'<span class="doc-status-err" title="Empty">{SVG_ALERT_RED}</span>'
-        elif status == "error":
-            meta = "Processing failed"
-            status_badge = f'<span class="doc-status-err" title="Error">{SVG_ALERT_RED}</span>'
-        else:
-            meta = f"{doc['size_kb']} KB · Processing"
-            status_badge = f'<span class="doc-status-ok" title="Processing">{SVG_CHECK_GREEN}</span>'
-
-        c_card, c_menu = st.columns([6.5, 1], vertical_alignment="center")
-        with c_card:
-            st.markdown(
-                f'<div class="doc-item-card">'
-                f'<div class="doc-item-left">'
-                f'<span class="doc-type-icon {badge_cls}">{html.escape(ext_upper)}</span>'
-                f'<div class="doc-item-info">'
-                f'<div class="doc-item-name" title="{html.escape(doc["name"])}">{html.escape(doc["name"])}</div>'
-                f'<div class="doc-item-meta">{html.escape(meta)}</div>'
-                f"</div></div>"
-                f"{status_badge}"
-                f"</div>",
-                unsafe_allow_html=True,
+        if not q_filter or any(q_filter in m["content"].lower() for m in st.session_state.messages):
+            st.button(
+                cur_title or "Current chat",
+                key="hist_current",
+                icon=":material/chat_bubble_outline:",
+                type="primary",
+                width="stretch",
             )
-        with c_menu:
-            with st.popover("", icon=":material/more_vert:", help="Document options"):
-                st.markdown(f"**{doc['name']}**")
-                st.caption(f"Type: {ext_upper} · Size: {doc['size_kb']} KB · Passages: {chunks}")
-                if info.get("error"):
-                    st.error(info["error"])
-                if st.button("Remove", key=f"rm_{doc['id']}", icon=":material/delete:", width="stretch"):
-                    remove_doc(doc["id"])
-                    st.rerun()
 
-    if not compact and docs:
-        st.divider()
-        if st.button("Clear all documents", icon=":material/delete_sweep:", type="secondary"):
-            st.session_state.docs = []
-            st.rerun()
-
-
-# --------------------------------------------------------------------------- #
-# App
-# --------------------------------------------------------------------------- #
-init_state()
-
-env_api_key = get_api_key()
-
-with st.sidebar:
-    st.markdown(CSS, unsafe_allow_html=True)
-    st.markdown(
-        f'<div class="sidebar-brand">{SVG_ATLAS_LOGO}<span class="atlas-wordmark">Atlas</span></div>',
-        unsafe_allow_html=True,
-    )
-
-    for nav_name, nav_icon in NAV_ITEMS:
-        is_active = st.session_state.active_nav == nav_name
-        if st.button(
-            nav_name,
-            key=f"nav_{nav_name}",
-            icon=nav_icon,
-            type="primary" if is_active else "secondary",
-            width="stretch",
-        ):
-            st.session_state.active_nav = nav_name
-            st.rerun()
-
-    st.markdown(
-        '<div class="sidebar-divider"></div><div class="config-heading">Configuration</div>',
-        unsafe_allow_html=True,
-    )
-
-    st.markdown(
-        f'<div class="cfg-label"><span class="cfg-label-left">{SVG_KEY_ICON}<span>Groq API Key</span></span></div>',
-        unsafe_allow_html=True,
-    )
-    entered_key = st.text_input(
-        "Groq API Key",
-        value=st.session_state.api_key_override,
-        type="password",
-        placeholder="Configured via environment" if env_api_key else "Enter gsk_...",
-        label_visibility="collapsed",
-    )
-    st.session_state.api_key_override = entered_key
-    api_key = entered_key.strip() or env_api_key
-
-    models, model_error = [], None
-    if api_key:
-        try:
-            models = list_models(api_key)
-        except Exception as exc:
-            model_error = str(exc)
-
-    st.markdown(
-        f'<div class="cfg-label"><span class="cfg-label-left">{SVG_LAYERS_SIDEBAR}<span>Model</span></span></div>',
-        unsafe_allow_html=True,
-    )
-    if models:
-        default_i = models.index(DEFAULT_MODEL) if DEFAULT_MODEL in models else 0
-        model_id = st.selectbox("Model", models, index=default_i, label_visibility="collapsed")
+    archived = [
+        s
+        for s in st.session_state.chat_sessions
+        if s["id"] != st.session_state.active_session_id
+        and (not q_filter or q_filter in s["title"].lower() or any(q_filter in m["content"].lower() for m in s["messages"]))
+    ]
+    if not st.session_state.messages and not archived:
+        st.markdown('<div class="sb-muted">No conversations yet</div>', unsafe_allow_html=True)
     else:
-        model_id = DEFAULT_MODEL
-        st.selectbox("Model", [DEFAULT_MODEL], index=0, disabled=True, label_visibility="collapsed")
-        if model_error:
-            st.error(f"Could not load models: {model_error}")
+        for sess in archived[:12]:
+            if st.button(
+                sess["title"],
+                key=f"sess_{sess['id']}",
+                icon=":material/chat_bubble_outline:",
+                width="stretch",
+            ):
+                save_current_session()
+                st.session_state.messages = list(sess["messages"])
+                st.session_state.web_pages = dict(sess.get("web_pages", {}))
+                st.session_state.session_images = list(sess.get("session_images", []))
+                st.session_state.pending_images = []
+                st.session_state.active_session_id = sess["id"]
+                st.session_state.feedback = {}
+                st.rerun()
 
-    temp_label_slot = st.empty()
-    temperature = st.slider(
-        "Temperature",
-        0.0,
-        1.5,
-        0.20,
-        0.05,
-        label_visibility="collapsed",
-    )
-    temp_label_slot.markdown(
-        f'<div class="cfg-label"><span class="cfg-label-left">{SVG_SLIDERS_ICON}<span>Temperature</span></span>'
-        f'<span class="cfg-temp-val">{temperature:.2f}</span></div>',
-        unsafe_allow_html=True,
-    )
+    # Settings pinned at bottom of sidebar
+    with st.expander("Settings", icon=":material/settings:"):
+        entered_key = st.text_input(
+            "Groq API Key",
+            value=st.session_state.api_key_override,
+            type="password",
+            placeholder="Configured via env" if env_api_key else "Enter gsk_...",
+        )
+        st.session_state.api_key_override = entered_key
+        api_key = entered_key.strip() or env_api_key
 
-    with st.expander("Advanced settings"):
+        models, model_error = [], None
+        if api_key:
+            try:
+                models = list_models(api_key)
+            except Exception as exc:
+                model_error = str(exc)
+
+        if models:
+            default_i = models.index(DEFAULT_MODEL) if DEFAULT_MODEL in models else 0
+            model_id = st.selectbox("Model", models, index=default_i)
+        else:
+            model_id = DEFAULT_MODEL
+            st.selectbox("Model", [DEFAULT_MODEL], index=0, disabled=True)
+            if model_error:
+                st.error(f"Could not load models: {model_error}")
+
+        temperature = st.slider("Temperature", 0.0, 1.5, 0.20, 0.05)
         st.session_state.top_k = st.slider("Passages per question", 1, 10, st.session_state.top_k)
         st.session_state.min_score = st.slider("Minimum relevance", 0.0, 0.5, st.session_state.min_score, 0.01)
         st.session_state.strict = st.toggle("Answer only from documents", value=st.session_state.strict)
@@ -1549,296 +2152,136 @@ with st.sidebar:
         st.session_state.chunk_overlap = st.slider("Overlap (words)", 0, 150, st.session_state.chunk_overlap, 5)
         st.session_state.memory_turns = st.slider("Conversation memory", 2, 20, st.session_state.memory_turns, 2)
 
+        if st.session_state.messages:
+            st.download_button(
+                "Export chat",
+                export_markdown(st.session_state.messages),
+                "conversation.md",
+                "text/markdown",
+                icon=":material/download:",
+                width="stretch",
+            )
+
+# --------------------------------------------------------------------------- #
+# Centered 768px Conversation Workspace
+# --------------------------------------------------------------------------- #
+regen_idx = st.session_state.regenerate_idx
+if regen_idx is not None and 0 < regen_idx < len(st.session_state.messages):
+    st.session_state.regenerate_idx = None
+    prev_user = st.session_state.messages[regen_idx - 1]
+    user_prompt = prev_user["content"]
+    st.session_state.pending_images = list(prev_user.get("user_images", []))
+    st.session_state.messages = st.session_state.messages[: regen_idx - 1]
+    st.session_state.pending_prompt = user_prompt
+
+is_empty_chat = not st.session_state.messages and not st.session_state.pending_prompt
+
+if is_empty_chat:
     st.markdown(
-        f'<div class="sidebar-brand-card">'
-        f'<div class="brand-card-top">'
-        f'<span class="brand-card-icon">{SVG_SIDEBAR_DOC}</span>'
-        f'<div><div class="brand-card-title">Atlas</div><div class="brand-card-sub">Document Q&amp;A</div></div>'
-        f'</div>'
-        f'<p class="brand-card-desc">Chat with your documents with grounded answers.</p>'
-        f'{SVG_WAVE_SIDEBAR}'
-        f'</div>',
+        '<div class="empty-hero"><h1>How can I help you today?</h1></div>',
         unsafe_allow_html=True,
     )
-
-# --------------------------------------------------------------------------- #
-# Build Document Index
-# --------------------------------------------------------------------------- #
-index, build_error = None, None
-if st.session_state.docs:
-    files = tuple((d["name"], d["data"]) for d in st.session_state.docs)
-    overlap = min(st.session_state.chunk_overlap, st.session_state.chunk_size - 10)
-    sig = hashlib.sha256(
-        b"".join(d for _, d in files) + str((st.session_state.chunk_size, overlap)).encode()
-    ).hexdigest()
-    try:
-        with st.spinner("Indexing documents..."):
-            index = build_index(sig, files, st.session_state.chunk_size, overlap)
-        if index and not index.get("chunks"):
-            build_error = "No readable text was found. Scanned PDFs require OCR before upload."
-    except Exception as exc:
-        build_error = f"Could not process files: {exc}"
-
-has_docs = bool(index and index.get("chunks"))
-
-# --------------------------------------------------------------------------- #
-# Application Header (#F1F3FA, 72-80px height, spanning workspace + doc panel)
-# --------------------------------------------------------------------------- #
-nav = st.session_state.active_nav
-header_titles = {
-    "Chat": "Document Q&A",
-    "Documents": "Documents",
-    "History": "History",
-    "Settings": "Settings",
-}
-
-with st.container(key="app_header_bar"):
-    has_msgs = bool(st.session_state.messages)
-    if has_msgs and nav == "Chat":
-        h_left, h_right = st.columns([2.6, 1.8], vertical_alignment="center")
-    else:
-        h_left, h_right = st.columns([3.6, 1.0], vertical_alignment="center")
-
-    with h_left:
-        st.markdown(
-            f'<div class="app-header-left">'
-            f'<span class="header-accent-bar"></span>'
-            f'<div class="header-title">{html.escape(header_titles[nav])}</div>'
-            f'</div>',
-            unsafe_allow_html=True,
+    centered_col = st.container()
+    with centered_col:
+        composer_val = st.chat_input(
+            "Ask anything",
+            accept_file="multiple",
+            file_type=ALL_UPLOAD_EXTS,
+            key="empty_chat_input",
         )
-    with h_right:
-        if has_msgs and nav == "Chat":
-            ha1, ha2, ha3 = st.columns([1, 0.9, 1.25])
-            with ha1:
-                st.download_button(
-                    "Export",
-                    export_markdown(st.session_state.messages),
-                    "conversation.md",
-                    "text/markdown",
-                    icon=":material/download:",
-                    width="stretch",
-                )
-            with ha2:
-                if st.button("Clear", icon=":material/delete:", width="stretch"):
-                    st.session_state.messages = []
-                    st.rerun()
-            with ha3:
-                toggle_txt = "Hide Docs" if st.session_state.show_docs_panel else f"Docs ({len(st.session_state.docs)})"
-                if st.button(toggle_txt, icon=":material/dock_to_left:", width="stretch"):
-                    st.session_state.show_docs_panel = not st.session_state.show_docs_panel
-                    st.rerun()
-        elif has_msgs:
-            ha1, ha2 = st.columns(2)
-            with ha1:
-                st.download_button(
-                    "Export",
-                    export_markdown(st.session_state.messages),
-                    "conversation.md",
-                    "text/markdown",
-                    icon=":material/download:",
-                    width="stretch",
-                )
-            with ha2:
-                if st.button("Clear", icon=":material/delete:", width="stretch"):
-                    st.session_state.messages = []
-                    st.rerun()
-        elif nav == "Chat":
-            toggle_txt = "Hide Docs" if st.session_state.show_docs_panel else f"Docs ({len(st.session_state.docs)})"
-            if st.button(toggle_txt, icon=":material/dock_to_left:", width="stretch"):
-                st.session_state.show_docs_panel = not st.session_state.show_docs_panel
-                st.rerun()
-
-# --------------------------------------------------------------------------- #
-# Main Workspace Views
-# --------------------------------------------------------------------------- #
-if nav == "Chat":
-    if st.session_state.show_docs_panel:
-        col_main, col_docs = st.columns([55, 27], gap="small")
-    else:
-        col_main = st.container()
-        col_docs = None
-
-    with col_main:
-        regen_idx = st.session_state.regenerate_idx
-        if regen_idx is not None and 0 < regen_idx < len(st.session_state.messages):
-            st.session_state.regenerate_idx = None
-            user_prompt = st.session_state.messages[regen_idx - 1]["content"]
-            st.session_state.messages = st.session_state.messages[: regen_idx - 1]
-            st.session_state.pending_prompt = user_prompt
-
-        if not st.session_state.messages and not st.session_state.pending_prompt:
-            st.markdown(
-                f'<div class="welcome-stage">'
-                f'{SVG_WAVES_WELCOME}'
-                f'<div class="welcome-content">'
-                f'<div class="welcome-svg-wrap">{SVG_WELCOME_ILLUSTRATION}</div>'
-                f'<div class="welcome-heading">Ask anything about <span>your documents</span></div>'
-                f'<p class="welcome-sub">Upload your files, ask questions, and get accurate, cited answers instantly.</p>'
-                f'<div class="feature-cards-row">'
-                f'<div class="f-card">'
-                f'<div class="f-icon-box f-icon-blue">{SVG_UPLOAD_CARD}</div>'
-                f'<div class="f-title">Upload Documents</div>'
-                f'<p class="f-sub">PDF, TXT, MD</p>'
-                f'</div>'
-                f'<div class="f-card">'
-                f'<div class="f-icon-box f-icon-purple">{SVG_CHAT_CARD}</div>'
-                f'<div class="f-title">Ask Questions</div>'
-                f'<p class="f-sub">Get precise answers</p>'
-                f'</div>'
-                f'<div class="f-card">'
-                f'<div class="f-icon-box f-icon-teal">{SVG_LAYERS_CARD}</div>'
-                f'<div class="f-title">View Citations</div>'
-                f'<p class="f-sub">Trace to source</p>'
-                f'</div>'
-                f'</div>'
-                f'</div>'
-                f'</div>',
-                unsafe_allow_html=True,
-            )
-        else:
-            chat_scroll = st.container(height=540, border=False, autoscroll=True)
-            with chat_scroll:
-                for idx, msg in enumerate(st.session_state.messages):
-                    with st.chat_message(msg["role"]):
-                        st.markdown(msg["content"])
-                        if msg["role"] == "assistant":
-                            if msg.get("sources"):
-                                with st.expander(f"Sources ({len(msg['sources'])})"):
-                                    render_sources(msg["sources"])
-                            a_col1, a_col2, _ = st.columns([1.15, 1.4, 5])
-                            with a_col1:
-                                with st.popover("Copy", icon=":material/content_copy:"):
-                                    st.code(msg["content"], language="markdown")
-                            with a_col2:
-                                if st.button(
-                                    "Regenerate",
-                                    key=f"regen_{idx}",
-                                    icon=":material/refresh:",
-                                ):
-                                    st.session_state.regenerate_idx = idx
-                                    st.rerun()
-
-                if st.session_state.pending_prompt:
-                    prompt_text = st.session_state.pending_prompt
-                    st.session_state.pending_prompt = None
-                    if not api_key:
-                        st.error("Add your Groq API key in the sidebar to continue.")
-                    else:
-                        with st.chat_message("user"):
-                            st.markdown(prompt_text)
-                        answer, hits = generate_reply(prompt_text, api_key, model_id, temperature, index, has_docs)
-                        st.session_state.messages.append({"role": "user", "content": prompt_text})
-                        st.session_state.messages.append({"role": "assistant", "content": answer, "sources": hits})
+else:
+    for idx, msg in enumerate(st.session_state.messages):
+        with st.chat_message(msg["role"]):
+            if msg.get("user_images"):
+                render_user_images(msg["user_images"])
+            st.markdown(msg["content"])
+            if msg["role"] == "assistant":
+                if msg.get("images"):
+                    render_images_grid(msg["images"], f"chat_{idx}")
+                if msg.get("sources"):
+                    with st.expander(f"Sources ({len(msg['sources'])})"):
+                        render_sources(msg["sources"])
+                fb = st.session_state.feedback.get(idx)
+                with st.container(horizontal=True, gap=None, key=f"msg_actions_{idx}"):
+                    render_copy_icon(msg["content"], f"c_{idx}")
+                    if st.button("", key=f"regen_{idx}", icon=":material/refresh:", help="Regenerate", width="content"):
+                        st.session_state.regenerate_idx = idx
+                        st.rerun()
+                    if st.button(
+                        "",
+                        key=f"up_{idx}",
+                        icon=":material/thumb_up:",
+                        type="primary" if fb == "up" else "secondary",
+                        help="Good response",
+                        width="content",
+                    ):
+                        st.session_state.feedback[idx] = None if fb == "up" else "up"
+                        st.rerun()
+                    if st.button(
+                        "",
+                        key=f"down_{idx}",
+                        icon=":material/thumb_down:",
+                        type="primary" if fb == "down" else "secondary",
+                        help="Bad response",
+                        width="content",
+                    ):
+                        st.session_state.feedback[idx] = None if fb == "down" else "down"
                         st.rerun()
 
-        composer_val = st.chat_input(
-            "Ask a question about your documents...",
-            accept_file="multiple",
-            file_type=["pdf", "txt", "md"],
-            key="main_chat_input",
-        )
-        if composer_val:
-            attached_files = getattr(composer_val, "files", None) or []
-            prompt_text = (getattr(composer_val, "text", None) or "").strip()
-            added_from_chat = ingest_uploaded_files(attached_files)
+    if st.session_state.pending_prompt:
+        prompt_text = st.session_state.pending_prompt
+        pending_imgs = list(st.session_state.pending_images)
+        st.session_state.pending_prompt = None
+        st.session_state.pending_images = []
+        if not api_key:
+            st.error("Add your Groq API key in Settings (sidebar) to continue.")
+        else:
+            with st.chat_message("user"):
+                if pending_imgs:
+                    render_user_images(pending_imgs)
+                st.markdown(prompt_text)
+            answer, hits, images = generate_reply(
+                prompt_text,
+                api_key,
+                model_id,
+                temperature,
+                index,
+                has_docs,
+                attached_user_images=pending_imgs,
+                available_models=models,
+            )
+            remember_session_images(pending_imgs)
+            user_msg = {"role": "user", "content": prompt_text}
+            if pending_imgs:
+                user_msg["user_images"] = pending_imgs
+            st.session_state.messages.append(user_msg)
+            st.session_state.messages.append(
+                {"role": "assistant", "content": answer, "sources": hits, "images": images}
+            )
+            save_current_session()
+            st.rerun()
 
-            if prompt_text:
-                if not api_key:
-                    st.error("Add your Groq API key in the sidebar to continue.")
-                else:
-                    st.session_state.pending_prompt = prompt_text
-                    st.rerun()
-            elif added_from_chat:
-                st.rerun()
+    composer_val = st.chat_input(
+        "Ask anything",
+        accept_file="multiple",
+        file_type=ALL_UPLOAD_EXTS,
+        key="main_chat_input",
+    )
 
-    if col_docs is not None:
-        with col_docs:
-            render_document_panel(index, build_error, compact=True)
+if composer_val:
+    attached_files = getattr(composer_val, "files", None) or []
+    prompt_text = (getattr(composer_val, "text", None) or "").strip()
+    added_docs, attached_imgs = split_and_ingest_chat_files(attached_files)
 
-elif nav == "Documents":
-    st.markdown('<div class="subpage-wrap">', unsafe_allow_html=True)
-    c_up, c_list = st.columns([1, 1.5], gap="large")
-    with c_up:
-        st.markdown("#### Upload Files")
-        st.caption("Add PDF, TXT, or Markdown files to include in retrieval.")
-        picked = st.file_uploader(
-            "Drag and drop files",
-            type=["pdf", "txt", "md"],
-            accept_multiple_files=True,
-            key=f"page_uploader_{st.session_state.uploader_nonce}",
-        )
-        if picked:
-            added = ingest_uploaded_files(picked)
-            if added:
-                st.session_state.uploader_nonce += 1
-                st.rerun()
-        if has_docs:
-            st.success(f"{len(index['chunks'])} passages indexed across {len(st.session_state.docs)} document(s).")
-    with c_list:
-        render_document_panel(index, build_error, compact=False)
-    st.markdown("</div>", unsafe_allow_html=True)
+    if attached_imgs and not prompt_text:
+        prompt_text = "Describe this image and extract any visible text."
 
-elif nav == "History":
-    st.markdown('<div class="subpage-wrap">', unsafe_allow_html=True)
-    if not st.session_state.messages:
-        st.info("No conversation history yet. Start a conversation in Chat.")
-    else:
-        query_filter = st.text_input("Search conversation", placeholder="Filter messages by keyword...")
-        pairs = []
-        msgs = st.session_state.messages
-        for i in range(0, len(msgs), 2):
-            u_msg = msgs[i]
-            a_msg = msgs[i + 1] if i + 1 < len(msgs) else None
-            if query_filter:
-                q_low = query_filter.lower()
-                in_u = q_low in u_msg["content"].lower()
-                in_a = a_msg and q_low in a_msg["content"].lower()
-                if not (in_u or in_a):
-                    continue
-            pairs.append((i // 2 + 1, u_msg, a_msg))
-
-        if not pairs:
-            st.caption("No turns match that keyword.")
-        for turn_no, u_msg, a_msg in pairs:
-            with st.expander(f"Turn {turn_no}: {u_msg['content'][:80]}", expanded=True):
-                st.markdown(f"**You:** {u_msg['content']}")
-                if a_msg:
-                    st.markdown(f"**Atlas:** {a_msg['content']}")
-                    if a_msg.get("sources"):
-                        render_sources(a_msg["sources"])
-    st.markdown("</div>", unsafe_allow_html=True)
-
-elif nav == "Settings":
-    st.markdown('<div class="subpage-wrap">', unsafe_allow_html=True)
-    s1, s2 = st.columns(2, gap="large")
-    with s1:
-        st.markdown("#### Retrieval")
-        st.session_state.top_k = st.slider("Passages per question", 1, 10, st.session_state.top_k, key="set_topk")
-        st.session_state.min_score = st.slider(
-            "Minimum relevance",
-            0.0,
-            0.5,
-            st.session_state.min_score,
-            0.01,
-            key="set_minscore",
-            help="Passages scoring below this cosine similarity threshold are ignored.",
-        )
-        st.session_state.strict = st.toggle(
-            "Answer only from documents",
-            value=st.session_state.strict,
-            key="set_strict",
-        )
-    with s2:
-        st.markdown("#### Chunking & Memory")
-        st.session_state.chunk_size = st.slider("Chunk size (words)", 80, 500, st.session_state.chunk_size, 10, key="set_chunk")
-        st.session_state.chunk_overlap = st.slider("Overlap (words)", 0, 150, st.session_state.chunk_overlap, 5, key="set_overlap")
-        st.session_state.memory_turns = st.slider(
-            "Conversation memory (messages)",
-            2,
-            20,
-            st.session_state.memory_turns,
-            2,
-            key="set_mem",
-        )
-    st.markdown("</div>", unsafe_allow_html=True)
+    if prompt_text:
+        if not api_key:
+            st.error("Add your Groq API key in Settings (sidebar) to continue.")
+        else:
+            st.session_state.pending_images = attached_imgs
+            st.session_state.pending_prompt = prompt_text
+            st.rerun()
+    elif added_docs:
+        st.rerun()
